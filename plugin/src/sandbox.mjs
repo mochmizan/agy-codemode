@@ -301,34 +301,52 @@ export async function executeInSandbox({
       };
     } else {
       sandboxMode = "node-permission";
-      // Create a clean working view in runDir via symlinks
-      fs.symlinkSync(path.join(p.home, "package.json"), path.join(runDir, "package.json"));
-      fs.symlinkSync(p.serversDir, path.join(runDir, "servers"));
-      fs.symlinkSync(p.runtimeDir, path.join(runDir, "runtime"));
-      fs.symlinkSync(p.skillsDir, path.join(runDir, "skills"));
-      fs.symlinkSync(p.workspaceDir, path.join(runDir, "workspace"));
+      // Canonicalize paths so macOS /var -> /private/var symlinks don't fail Node --permission realpath checks
+      const canon = (fp) => {
+        try {
+          return fs.realpathSync(fp);
+        } catch {
+          return fp;
+        }
+      };
+      const realRunDir = canon(runDir);
+      const realPkgJson = canon(path.join(p.home, "package.json"));
+      const realServersDir = canon(p.serversDir);
+      const realRuntimeDir = canon(p.runtimeDir);
+      const realWorkspaceDir = canon(p.workspaceDir);
+      const realSkillsDir = canon(p.skillsDir);
+      const realSockPath = path.join(realRunDir, path.basename(sockPath));
+      const realPreloadPath = path.join(realRunDir, path.basename(preloadHostPath));
+      const realEntryPath = path.join(realRunDir, path.basename(entryHostPath));
+
+      // Create a clean working view in realRunDir via symlinks
+      fs.symlinkSync(realPkgJson, path.join(realRunDir, "package.json"));
+      fs.symlinkSync(realServersDir, path.join(realRunDir, "servers"));
+      fs.symlinkSync(realRuntimeDir, path.join(realRunDir, "runtime"));
+      fs.symlinkSync(realSkillsDir, path.join(realRunDir, "skills"));
+      fs.symlinkSync(realWorkspaceDir, path.join(realRunDir, "workspace"));
 
       cmd = realNode;
       args = [
         ...nodeFlags,
-        `--allow-fs-read=${runDir}`,
-        `--allow-fs-read=${path.join(p.home, "package.json")}`,
-        `--allow-fs-read=${p.serversDir}`,
-        `--allow-fs-read=${p.runtimeDir}`,
-        `--allow-fs-read=${p.workspaceDir}`,
-        `--allow-fs-read=${p.skillsDir}`,
-        `--allow-fs-write=${p.workspaceDir}`,
-        `--allow-fs-write=${sockPath}`,
-        `--import=${preloadHostPath}`,
-        entryHostPath,
+        `--allow-fs-read=${realRunDir}`,
+        `--allow-fs-read=${realPkgJson}`,
+        `--allow-fs-read=${realServersDir}`,
+        `--allow-fs-read=${realRuntimeDir}`,
+        `--allow-fs-read=${realWorkspaceDir}`,
+        `--allow-fs-read=${realSkillsDir}`,
+        `--allow-fs-write=${realWorkspaceDir}`,
+        `--allow-fs-write=${realSockPath}`,
+        `--import=${realPreloadPath}`,
+        realEntryPath,
       ];
-      cwd = runDir;
+      cwd = realRunDir;
       env = {
         PATH: "/usr/local/bin:/usr/bin:/bin",
-        AGY_CODEMODE_SOCK: sockPath,
+        AGY_CODEMODE_SOCK: realSockPath,
         AGY_CODEMODE_TOKEN: token,
-        CODEMODE_WORKSPACE: p.workspaceDir,
-        CODEMODE_SKILLS: p.skillsDir,
+        CODEMODE_WORKSPACE: realWorkspaceDir,
+        CODEMODE_SKILLS: realSkillsDir,
       };
     }
 
