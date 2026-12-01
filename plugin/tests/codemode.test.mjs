@@ -1,0 +1,968 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { ensureLayout, loadServersConfig } from "../src/config.mjs";
+import { searchCatalog, syncCatalog, updateRosterFile } from "../src/codegen.mjs";
+import { discoverAntigravityPlugins, keepPluginSkills } from "../src/discovery.mjs";
+import { formatExecuteResult, formatSearchResult, stripTerminalNoise } from "../src/format.mjs";
+import { executeInSandbox, probeBwrap, redactSecretsText } from "../src/sandbox.mjs";
+import { UpstreamPool } from "../src/upstream-pool.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MOCK_SERVER = path.join(__dirname, "mock-mcp-server.mjs");
+const MCP_SERVER = path.resolve(__dirname, "..", "src", "mcp-server.mjs");
+
+function makeTempHome({ includeNative = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-test-"));
+  const p = ensureLayout(dir);
+  fs.writeFileSync(
+    p.serversJson,
+    JSON.stringify(
+      {
+        builtins: { native: includeNative },
+        mcpServers: {
+          mock: {
+            command: process.execPath,
+            args: [MOCK_SERVER],
+            env: {
+              MOCK_UPSTREAM_SECRET: "super-secret-upstream-token-99999",
+            },
+          },
+        },
+      },
+      null,
+      2
+    ) + "\n"
+  );
+  return dir;
+}
+
+test("1. Sync upstream MCP server & generate typed TypeScript stubs", async () => {
+  const home = makeTempHome();
+  const pool = new UpstreamPool(loadServersConfig(home));
+  try {
+    const meta = await syncCatalog(home, pool);
+    assert.equal(meta.errors.length, 0);
+    assert.equal(meta.toolCount, 3);
+    assert.deepEqual(meta.servers, ["mock"]);
+
+    const listStub = path.join(home, "servers", "mock", "listItems.ts");
+    const getStub = path.join(home, "servers", "mock", "getItem.ts");
+    assert.ok(fs.existsSync(listStub), "listItems.ts generated");
+    assert.ok(fs.existsSync(getStub), "getItem.ts generated");
+
+    const listSrc = fs.readFileSync(listStub, "utf8");
+    assert.match(listSrc, /export interface ListItemsInput/);
+    assert.match(listSrc, /priority\?: "P0" \| "P1" \| "P2"/);
+    assert.match(listSrc, /export async function listItems/);
+
+    // Progressive disclosure search levels
+    const namesRes = searchCatalog(home, { query: "item", detail: "names" });
+    assert.equal(namesRes.matchedCount, 2);
+    assert.equal(namesRes.tools[0].source, undefined);
+
+    const fullRes = searchCatalog(home, { query: "get", server: "mock", detail: "full" });
+    assert.equal(fullRes.returnedCount, 1);
+    assert.match(fullRes.tools[0].source, /export async function getItem/);
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("2. Programmatic batching (Promise.all + local filter + workspace persistence)", async () => {
+  const home = makeTempHome();
+  const pool = new UpstreamPool(loadServersConfig(home));
+  try {
+    await syncCatalog(home, pool);
+
+    const res = await executeInSandbox({
+      home,
+      pool,
+      code: `
+        import fs from "node:fs";
+        import { listItems } from "./servers/mock/listItems.ts";
+        import { getItem } from "./servers/mock/getItem.ts";
+        import { echoSecretCheck } from "./servers/mock/echoSecretCheck.ts";
+
+        const p0 = (await listItems({ priority: "P0" })) as Array<{ id: number }>;
+        const details = await Promise.all(p0.map((x) => getItem({ id: x.id })));
+        const secretCheck = await echoSecretCheck();
+
+        fs.writeFileSync("./workspace/p0-summary.json", JSON.stringify(details, null, 2));
+        console.log(JSON.stringify({ count: details.length, titles: details.map((d: any) => d.title), secretCheck }));
+      `,
+    });
+
+    assert.equal(res.ok, true, `Sandbox failed: ${res.stderr}`);
+    assert.equal(res.mcpCalls.length, 4, "1 list + 2 get + 1 secretCheck");
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.equal(parsed.count, 2);
+    assert.deepEqual(parsed.titles, ["Fix login crash", "Memory leak in worker"]);
+    assert.equal(parsed.secretCheck.hasSecret, true);
+
+    // Persisted workspace artifact
+    const saved = JSON.parse(fs.readFileSync(path.join(home, "workspace", "p0-summary.json"), "utf8"));
+    assert.equal(saved.length, 2);
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("3. Saved skill execution (~/.gemini/codemode/skills/<name>.ts)", async () => {
+  const home = makeTempHome();
+  const pool = new UpstreamPool(loadServersConfig(home));
+  try {
+    await syncCatalog(home, pool);
+    fs.writeFileSync(
+      path.join(home, "skills", "count_p0.ts"),
+      `import { listItems } from "./servers/mock/listItems.ts";
+const items = (await listItems({ priority: "P0" })) as unknown[];
+console.log("p0=" + items.length);
+`
+    );
+
+    const res = await executeInSandbox({ home, pool, skill: "count_p0" });
+    assert.equal(res.ok, true, res.stderr);
+    assert.equal(res.stdout.trim(), "p0=2");
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("4. Sandbox security: host FS isolation, secret isolation, no child_process, timeout, redaction", async () => {
+  const home = makeTempHome();
+  const canaryFile = path.join(os.tmpdir(), `agy-cm-canary-${process.pid}.txt`);
+  fs.writeFileSync(canaryFile, "TOP_SECRET_CANARY_VALUE");
+  const pool = new UpstreamPool(loadServersConfig(home));
+
+  try {
+    await syncCatalog(home, pool);
+
+    // 4a. Cannot read host canary file or upstream secret env
+    const res1 = await executeInSandbox({
+      home,
+      pool,
+      code: `
+        import fs from "node:fs";
+        let canReadCanary = false;
+        try {
+          fs.readFileSync(${JSON.stringify(canaryFile)}, "utf8");
+          canReadCanary = true;
+        } catch {}
+        console.log(JSON.stringify({
+          canReadCanary,
+          upstreamSecretVisible: Boolean(process.env.MOCK_UPSTREAM_SECRET),
+        }));
+      `,
+    });
+    assert.equal(res1.ok, true, res1.stderr);
+    const sec1 = JSON.parse(res1.stdout.trim());
+    assert.equal(sec1.canReadCanary, false, "Host canary file must be unreadable");
+    assert.equal(sec1.upstreamSecretVisible, false, "Upstream MCP secret env must not leak");
+
+    // 4b. Cannot spawn child processes
+    const res2 = await executeInSandbox({
+      home,
+      pool,
+      code: `
+        import cp from "node:child_process";
+        cp.execSync("echo pwned");
+      `,
+    });
+    assert.equal(res2.ok, false, "child_process must be denied");
+
+    // 4c. Network blocked when bwrap is available
+    const bwrap = probeBwrap();
+    if (bwrap.available) {
+      const resNet = await executeInSandbox({
+        home,
+        pool,
+        code: `
+          try {
+            await fetch("https://1.1.1.1/", { signal: AbortSignal.timeout(1500) });
+            console.log("NET_OPEN");
+          } catch (e: any) {
+            console.log("NET_BLOCKED");
+          }
+        `,
+      });
+      assert.equal(resNet.ok, true, resNet.stderr);
+      assert.equal(resNet.sandboxMode, "bwrap+node-permission");
+      assert.equal(resNet.stdout.trim(), "NET_BLOCKED");
+    }
+
+    // 4d. Timeout enforcement
+    const resTimeout = await executeInSandbox({
+      home,
+      pool,
+      timeoutMs: 1000,
+      code: `while (true) {}`,
+    });
+    assert.equal(resTimeout.ok, false);
+    assert.equal(resTimeout.timedOut, true);
+
+    // 4e. Secret redaction
+    const redacted = redactSecretsText("Authorization: Bearer abcdef1234567890abcdef and ghp_1234567890abcdefghijkl");
+    assert.ok(!redacted.includes("abcdef1234567890abcdef"));
+    assert.ok(!redacted.includes("ghp_1234567890abcdefghijkl"));
+    assert.match(redacted, /\[REDACTED\]/);
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+    try { fs.unlinkSync(canaryFile); } catch {}
+  }
+});
+
+test("5. Full MCP server stdio protocol (initialize -> tools/list -> tools/call)", async () => {
+  const home = makeTempHome();
+  const proc = spawn(process.execPath, [MCP_SERVER], {
+    env: { ...process.env, AGY_CODEMODE_HOME: home },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let buf = "";
+  const waiters = new Map();
+  proc.stdout.setEncoding("utf8");
+  proc.stdout.on("data", (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const w = waiters.get(msg.id);
+      if (w) {
+        waiters.delete(msg.id);
+        w(msg);
+      }
+    }
+  });
+
+  let nextId = 1;
+  const rpc = (method, params) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout on ${method}`)), 15_000);
+      waiters.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+  };
+
+  try {
+    const init = await rpc("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "test-client", version: "1.0" },
+    });
+    assert.equal(init.result.serverInfo.name, "agy-codemode");
+
+    const list = await rpc("tools/list", {});
+    assert.equal(list.result.tools.length, 2);
+    assert.deepEqual(
+      list.result.tools.map((t) => t.name),
+      ["codemode_search", "codemode_execute"]
+    );
+
+    const search = await rpc("tools/call", {
+      name: "codemode_search",
+      arguments: { query: "item", resync: true },
+    });
+    const searchText = search.result.content[0].text;
+    assert.match(searchText, /^\[codemode_search: 2\/2 matched/);
+    assert.ok(searchText.includes("mock/list_items"));
+
+    const exec = await rpc("tools/call", {
+      name: "codemode_execute",
+      arguments: {
+        code: `import { listItems } from "./servers/mock/listItems.ts"; const r = await listItems(); console.log(JSON.stringify({ total: (r as any[]).length }));`,
+      },
+    });
+    assert.equal(exec.result.isError, false);
+    const execText = exec.result.content[0].text;
+    const [headerLine, ...bodyLines] = execText.split("\n");
+    assert.match(headerLine, /^\[ok exit=0 \d+ms .+ \| 1x mock\.list_items\]$/);
+    assert.equal(JSON.parse(bodyLines.join("\n").trim()).total, 4);
+  } finally {
+    proc.kill("SIGTERM");
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("6. Built-in native server (readFile, writeFile, editFile, runCommand, manageTask)", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-native-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-work-"));
+  const targetFile = path.join(workDir, "nested", "sample.txt");
+  ensureLayout(home);
+  const pool = new UpstreamPool(loadServersConfig(home));
+
+  try {
+    const meta = await syncCatalog(home, pool);
+    assert.equal(meta.errors.length, 0);
+    assert.deepEqual(meta.servers, ["native"]);
+    assert.equal(meta.toolCount, 5);
+
+    for (const stub of ["readFile.ts", "writeFile.ts", "editFile.ts", "runCommand.ts", "manageTask.ts"]) {
+      assert.ok(fs.existsSync(path.join(home, "servers", "native", stub)), `${stub} generated`);
+    }
+
+    const res = await executeInSandbox({
+      home,
+      pool,
+      code: `
+        import { writeFile } from "./servers/native/writeFile.ts";
+        import { readFile } from "./servers/native/readFile.ts";
+        import { editFile } from "./servers/native/editFile.ts";
+        import { runCommand } from "./servers/native/runCommand.ts";
+        import { manageTask } from "./servers/native/manageTask.ts";
+
+        const filePath = ${JSON.stringify(targetFile)};
+        await writeFile({ Path: filePath, Content: "alpha\\nbeta\\ngamma\\n" });
+        await editFile({ Path: filePath, Target: "beta", Replacement: "BETA_EDITED" });
+        const readRes = (await readFile({ Path: filePath, StartLine: 1, EndLine: 3 })) as any;
+
+        const syncCmd = (await runCommand({ CommandLine: "echo hello-native", Cwd: ${JSON.stringify(workDir)} })) as any;
+
+        // Background task: read one line from stdin, echo it, then wait until killed
+        const bgCmd = (await runCommand({
+          CommandLine: "read line; echo GOT:$line; sleep 30",
+          IsDaemon: true,
+        })) as any;
+
+        await manageTask({ Action: "send_input", TaskId: bgCmd.taskId, Input: "ping123\\n" });
+        await new Promise((r) => setTimeout(r, 150));
+        const statusRes = (await manageTask({ Action: "status", TaskId: bgCmd.taskId })) as any;
+        const listRes = (await manageTask({ Action: "list" })) as any;
+        const killRes = (await manageTask({ Action: "kill", TaskId: bgCmd.taskId })) as any;
+
+        console.log(JSON.stringify({
+          content: readRes.content,
+          syncOut: syncCmd.stdout.trim(),
+          bgStatus: bgCmd.status,
+          bgStdout: statusRes.stdout.trim(),
+          taskCount: listRes.tasks.length,
+          killed: killRes.killed,
+        }));
+      `,
+    });
+
+    assert.equal(res.ok, true, `Native sandbox failed: ${res.stderr}`);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.content, "alpha\nBETA_EDITED\ngamma");
+    assert.equal(out.syncOut, "hello-native");
+    assert.equal(out.bgStatus, "running");
+    assert.equal(out.bgStdout, "GOT:ping123");
+    assert.ok(out.taskCount >= 2);
+    assert.equal(out.killed, true);
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("7. Compact plain-text formatting, ANSI stripping, head+tail truncation, and spill-to-file", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-fmt-"));
+  try {
+    // ANSI + \r progress bar cleanup
+    const noisy = "\x1b[32mPASS\x1b[0m\nloading 10%\rloading 50%\rloaded 100%\n";
+    assert.equal(stripTerminalNoise(noisy), "PASS\nloaded 100%\n");
+
+    // Normal stdout + stderr + aggregated call counts (including error count)
+    const mixed = formatExecuteResult(
+      {
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        sandboxMode: "bwrap+node-permission",
+        durationMs: 42,
+        mcpCalls: [
+          { server: "native", tool: "read_file", ok: true, durationMs: 2 },
+          { server: "native", tool: "read_file", ok: true, durationMs: 1 },
+          { server: "native", tool: "run_command", ok: false, durationMs: 30 },
+        ],
+        stdout: "\x1b[36mstep 1 ok\x1b[0m\n",
+        stderr: "TypeError: boom\n",
+        truncated: false,
+      },
+      { home }
+    );
+    assert.equal(
+      mixed,
+      "[err exit=1 42ms bwrap+node-permission | 2x read_file, 1x run_command (1 err)]\nstep 1 ok\n--- stderr ---\nTypeError: boom"
+    );
+
+    // Tail-biased head+tail truncation + spill-to-file
+    const lines = Array.from({ length: 300 }, (_, i) => `line-${String(i + 1).padStart(3, "0")}: payload-abcdefghij`);
+    const bigStdout = lines.join("\n") + "\nFINAL_ERROR: AssertionError at line 300";
+    const formatted = formatExecuteResult(
+      {
+        ok: false,
+        exitCode: 1,
+        timedOut: false,
+        sandboxMode: "bwrap+node-permission",
+        durationMs: 99,
+        mcpCalls: [],
+        stdout: bigStdout,
+        stderr: "",
+        truncated: false,
+      },
+      { home, maxOutputChars: 1_200 }
+    );
+    assert.ok(Buffer.byteLength(formatted, "utf8") <= 1_200, `Expected compact output <= 1200 bytes, got ${Buffer.byteLength(formatted, "utf8")}`);
+    assert.ok(formatted.includes("line-001:"), "Head preserved");
+    assert.ok(formatted.includes("FINAL_ERROR: AssertionError at line 300"), "Tail preserved");
+    assert.match(formatted, /\.\.\. \[truncated: omitted \d+ lines \/ \d+ bytes — full output \(301 lines\): (.+\.log)\] \.\.\./);
+
+    const spillMatch = formatted.match(/full output \(301 lines\): (.+\.log)\]/);
+    assert.ok(spillMatch, "Spill file path present");
+    const spillContent = fs.readFileSync(spillMatch[1], "utf8");
+    assert.equal(spillContent, bigStdout);
+
+    // Compact codemode_search formatting
+    const searchOut = formatSearchResult(
+      {
+        configuredServers: ["native"],
+        totalIndexedTools: 5,
+        matchedCount: 1,
+        returnedCount: 1,
+        errors: [],
+        tools: [
+          {
+            server: "native",
+            tool: "read_file",
+            fn: "readFile",
+            signature: "readFile(args: { Path: string })",
+            description: "Read a UTF-8 file",
+            importPath: "./servers/native/readFile.ts",
+          },
+        ],
+      },
+      { detail: "summary" }
+    );
+    assert.ok(searchOut.startsWith("[codemode_search: 1/1 matched (5 indexed) | servers: native]"));
+    assert.ok(searchOut.includes("native/read_file (./servers/native/readFile.ts)"));
+    assert.ok(searchOut.includes("sig: readFile(args: { Path: string })"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("8. Output stress test: UTF-8 byte ceiling, surrogate-pair safety, single-line & 100-tool search", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-stress-"));
+  const hasLoneSurrogate = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  try {
+    // 1. 300KB flood even with caller asking for 50,000 -> hard-clamped <= 9,500 UTF-8 bytes
+    const flood = Array.from({ length: 5000 }, (_, i) => `row-${i}: ${"z".repeat(50)}`).join("\n") + "\nEND_MARKER";
+    const floodOut = formatExecuteResult(
+      { ok: true, exitCode: 0, timedOut: false, sandboxMode: "bwrap+node-permission", durationMs: 12, mcpCalls: [], stdout: flood, stderr: "", truncated: true },
+      { home, maxOutputChars: 50_000 }
+    );
+    assert.ok(Buffer.byteLength(floodOut, "utf8") <= 9_500, `Flood exceeded 9500B: ${Buffer.byteLength(floodOut, "utf8")}`);
+    assert.ok(floodOut.includes("sandbox-cap"));
+    assert.ok(floodOut.includes("END_MARKER"));
+
+    // 2. Single-line 50KB minified JSON (no newlines)
+    const singleLine = JSON.stringify({ items: Array.from({ length: 2000 }, (_, i) => ({ id: i, v: "abcdef" })) });
+    const singleOut = formatExecuteResult(
+      { ok: true, exitCode: 0, timedOut: false, sandboxMode: "bwrap+node-permission", durationMs: 5, mcpCalls: [], stdout: singleLine, stderr: "", truncated: false },
+      { home }
+    );
+    assert.ok(Buffer.byteLength(singleOut, "utf8") <= 6_000);
+    assert.match(singleOut, /omitted \d+ bytes — full output \(1 line\):/);
+
+    // 3. 4-byte emoji flood -> strictly <= 6,000 UTF-8 bytes AND zero broken surrogate pairs
+    const emojiFlood = "🔥".repeat(10_000);
+    const emojiOut = formatExecuteResult(
+      { ok: true, exitCode: 0, timedOut: false, sandboxMode: "bwrap+node-permission", durationMs: 5, mcpCalls: [], stdout: emojiFlood, stderr: "", truncated: false },
+      { home }
+    );
+    assert.ok(Buffer.byteLength(emojiOut, "utf8") <= 6_000, `Emoji exceeded 6000B: ${Buffer.byteLength(emojiOut, "utf8")}`);
+    assert.equal(hasLoneSurrogate(emojiOut), false, "Must never split UTF-16 surrogate pairs");
+
+    // 4. 100-tool codemode_search -> strictly <= 6,000 UTF-8 bytes
+    const manyTools = Array.from({ length: 100 }, (_, i) => ({
+      server: "big",
+      tool: `tool_${i}`,
+      fn: `tool${i}`,
+      signature: `tool${i}(input: { a: string, b: number }): Promise<unknown>`,
+      description: `Description for tool ${i} with some extra text to pad length`,
+      importPath: `./servers/big/tool${i}.ts`,
+    }));
+    const searchOut = formatSearchResult({
+      configuredServers: ["big"],
+      totalIndexedTools: 100,
+      matchedCount: 100,
+      returnedCount: 100,
+      errors: [],
+      tools: manyTools,
+    });
+    assert.ok(Buffer.byteLength(searchOut, "utf8") <= 6_000, `Search exceeded 6000B: ${Buffer.byteLength(searchOut, "utf8")}`);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("9. Built-in native helpers are pre-imported as globals (and backward-compatible with explicit imports)", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-globals-"));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-globals-work-"));
+  const sampleFile = path.join(workDir, "hello.txt");
+  fs.writeFileSync(sampleFile, "alpha\nbeta\n", "utf8");
+
+  const pool = new UpstreamPool(loadServersConfig(home));
+  try {
+    await syncCatalog(home, pool);
+
+    // 1. Zero-import global usage (default bwrap mode)
+    const res1 = await executeInSandbox({
+      home,
+      pool,
+      code: `
+        const hasAll = [readFile, writeFile, editFile, runCommand, manageTask].every((f) => typeof f === "function");
+        const r = await readFile({ Path: ${JSON.stringify(sampleFile)} });
+        const cmd = await runCommand({ CommandLine: "echo preloaded-ok", WaitMsBeforeAsync: 2000 });
+        console.log(JSON.stringify({ hasAll, content: r.content.trim(), echo: cmd.stdout.trim() }));
+      `,
+    });
+    assert.equal(res1.ok, true, `Global preload failed: ${res1.stderr}`);
+    const parsed1 = JSON.parse(res1.stdout.trim());
+    assert.equal(parsed1.hasAll, true);
+    assert.equal(parsed1.content, "alpha\nbeta");
+    assert.equal(parsed1.echo, "preloaded-ok");
+
+    // 2. Explicit import still works without duplicate-identifier SyntaxError (also exercises fallback mode)
+    const res2 = await executeInSandbox({
+      home,
+      pool,
+      forceNoBwrap: true,
+      code: `
+        import { readFile } from "./servers/native/readFile.ts";
+        const r = await readFile({ Path: ${JSON.stringify(sampleFile)} });
+        console.log(r.content.trim());
+      `,
+    });
+    assert.equal(res2.ok, true, `Explicit import compat failed: ${res2.stderr}`);
+    assert.equal(res2.stdout.trim(), "alpha\nbeta");
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("10. Antigravity plugin discovery, JSONC, placeholders, self/meta exclusions, and modes", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-disc-"));
+  const pluginsDir = path.join(root, "plugins");
+  const configPath = path.join(root, "config.json");
+  const mcpCacheDir = path.join(root, "mcp-cache");
+  const home = path.join(root, "codemode-home");
+  fs.mkdirSync(pluginsDir, { recursive: true });
+  fs.mkdirSync(mcpCacheDir, { recursive: true });
+  ensureLayout(home);
+
+  const realSelfRoot = path.resolve(__dirname, "..");
+
+  // 1. Disabled skills+mcp plugin with JSONC + ${PLUGIN_ROOT} + ${env:TEST_SECRET}
+  const alphaDir = path.join(pluginsDir, "alpha-skills");
+  fs.mkdirSync(path.join(alphaDir, "skills", "helper"), { recursive: true });
+  fs.writeFileSync(
+    path.join(alphaDir, "skills", "helper", "SKILL.md"),
+    "---\nname: helper\ndescription: Helper skill for alpha\n---\n\n# Helper\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(alphaDir, "plugin.json"),
+    `{
+      // JSONC line comment
+      /* JSONC block comment */
+      "name": "alpha-skills",
+      "description": "Alpha skills plugin",
+    }\n`,
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(alphaDir, "mcp_config.json"),
+    `{
+      // Server config with placeholders and trailing commas
+      "mcpServers": {
+        "alpha": {
+          "command": ${JSON.stringify(process.execPath)},
+          "args": ["\${PLUGIN_ROOT}/server.mjs",],
+          "env": {
+            "API_SECRET": "\${env:TEST_SECRET}",
+          },
+        },
+      },
+    }\n`,
+    "utf8"
+  );
+
+  // 2. Enabled pure-mcp plugin (note: script path outside realSelfRoot so self-exclusion doesn't trigger)
+  const betaDir = path.join(pluginsDir, "beta-pure");
+  fs.mkdirSync(betaDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(betaDir, "plugin.json"),
+    JSON.stringify({ name: "beta-pure", description: "Beta pure MCP" }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(betaDir, "mcp_config.json"),
+    JSON.stringify({
+      mcpServers: {
+        beta: {
+          command: process.execPath,
+          args: ["${PLUGIN_ROOT}/beta-server.mjs"],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  // 3. Meta-plugin denylist entry (agy-prefill)
+  const prefillDir = path.join(pluginsDir, "agy-prefill");
+  fs.mkdirSync(prefillDir, { recursive: true });
+  fs.writeFileSync(path.join(prefillDir, "plugin.json"), JSON.stringify({ name: "agy-prefill" }), "utf8");
+  fs.writeFileSync(
+    path.join(prefillDir, "mcp_config.json"),
+    JSON.stringify({ mcpServers: { prefill: { command: process.execPath, args: [MOCK_SERVER] } } }),
+    "utf8"
+  );
+
+  // 4. Symlink to real agy-codemode plugin root (canonical self-recursion check)
+  fs.symlinkSync(realSelfRoot, path.join(pluginsDir, "my-codemode-alias"));
+
+  // IDE config: alpha-skills disabled, beta-pure enabled
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      plugins: {
+        "alpha-skills": { enabled: false },
+        "beta-pure": { enabled: true },
+      },
+    }),
+    "utf8"
+  );
+
+  const testSecret = "test-discovery-secret-token-xyz123";
+  const prevNoDisc = process.env.AGY_CODEMODE_NO_DISCOVERY;
+  const prevTestSecret = process.env.TEST_SECRET;
+
+  try {
+    const commonOpts = {
+      userHome: root,
+      env: { ...process.env, TEST_SECRET: testSecret },
+      pluginsDir,
+      configPath,
+      mcpCacheDir,
+      selfPluginRoot: realSelfRoot,
+    };
+
+    // mode: "all" includes both enabled & disabled, excludes agy-prefill & symlinked self
+    const resAll = discoverAntigravityPlugins({ ...commonOpts, mode: "all" });
+    assert.ok(resAll.servers["alpha-skills"], "alpha-skills discovered in mode=all");
+    assert.ok(resAll.servers["beta-pure"], "beta-pure discovered in mode=all");
+    assert.equal(resAll.servers["agy-prefill"], undefined, "meta-plugin excluded");
+    assert.equal(resAll.servers["my-codemode-alias"], undefined, "symlinked self excluded");
+    assert.equal(resAll.servers["agy-codemode"], undefined, "self excluded");
+
+    const alphaSpec = resAll.servers["alpha-skills"];
+    assert.equal(alphaSpec.args[0], path.join(fs.realpathSync(alphaDir), "server.mjs"));
+    assert.equal(alphaSpec.env.API_SECRET, testSecret);
+    assert.equal(alphaSpec._meta.bucket, "skills+mcp");
+    assert.equal(alphaSpec._meta.enabledInIde, false);
+    assert.equal(alphaSpec._meta.skills.length, 1);
+    assert.equal(alphaSpec._meta.skills[0].name, "helper");
+
+    assert.equal(resAll.servers["beta-pure"]._meta.bucket, "pure-mcp");
+    assert.equal(resAll.servers["beta-pure"]._meta.enabledInIde, true);
+
+    // mode: "disabled-plugins" skips enabled plugin
+    const resDisabled = discoverAntigravityPlugins({ ...commonOpts, mode: "disabled-plugins" });
+    assert.ok(resDisabled.servers["alpha-skills"], "disabled plugin included in disabled-plugins mode");
+    assert.equal(resDisabled.servers["beta-pure"], undefined, "enabled plugin skipped in disabled-plugins mode");
+    const betaRec = resDisabled.records.find((r) => r.pluginDir === "beta-pure");
+    assert.equal(betaRec?.status, "skipped-ide-owned");
+
+    // mode: "off" returns 0
+    const resOff = discoverAntigravityPlugins({ ...commonOpts, mode: "off" });
+    assert.equal(Object.keys(resOff.servers).length, 0);
+    assert.equal(resOff.records.length, 0);
+
+    // loadServersConfig captures expanded secret into secretsToRedact
+    delete process.env.AGY_CODEMODE_NO_DISCOVERY;
+    process.env.TEST_SECRET = testSecret;
+    const loaded = loadServersConfig(home, {
+      pluginsDir,
+      configPath,
+      mcpCacheDir,
+      selfPluginRoot: realSelfRoot,
+    });
+    assert.ok(loaded.secretsToRedact.includes(testSecret), "secretsToRedact captures TEST_SECRET");
+  } finally {
+    if (prevNoDisc === undefined) delete process.env.AGY_CODEMODE_NO_DISCOVERY;
+    else process.env.AGY_CODEMODE_NO_DISCOVERY = prevNoDisc;
+    if (prevTestSecret === undefined) delete process.env.TEST_SECRET;
+    else process.env.TEST_SECRET = prevTestSecret;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("11. Zero-spawn MCP cache, App UI filter, OAuth 401 skip, incremental configHash, and AGENTS.md roster", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-v03-"));
+  const home = path.join(root, "home");
+  const cacheDir = path.join(root, "cached-plugin-mcp");
+  const rosterPath = path.join(root, "AGENTS.md");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  ensureLayout(home);
+
+  fs.writeFileSync(path.join(cacheDir, "instructions.md"), "Cached instructions for testing.\n", "utf8");
+  fs.writeFileSync(
+    path.join(cacheDir, "tool_a.json"),
+    JSON.stringify({
+      name: "tool_a",
+      description: "Tool A from cache",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Search text" },
+        },
+        required: ["query"],
+      },
+    }),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(cacheDir, "app_ui.json"),
+    JSON.stringify({
+      name: "render_widget",
+      description: "App-only UI tool",
+      parameters: { type: "object", properties: {} },
+      _meta: { ui: { resourceUri: "ui://widget/main" } },
+    }),
+    "utf8"
+  );
+
+  fs.writeFileSync(
+    rosterPath,
+    "# Workspace Agents\n\n<!-- CODEMODE_ROSTER:START -->\nold-content\n<!-- CODEMODE_ROSTER:END -->\n",
+    "utf8"
+  );
+
+  // Local HTTP server returning 401 WWW-Authenticate: Bearer
+  const oauthServer = http.createServer((_req, res) => {
+    res.writeHead(401, {
+      "WWW-Authenticate": 'Bearer realm="test-oauth"',
+      "Content-Type": "text/plain",
+    });
+    res.end("Unauthorized");
+  });
+  await new Promise((resolve) => oauthServer.listen(0, "127.0.0.1", resolve));
+  const { port } = oauthServer.address();
+
+  const config = {
+    servers: {
+      cached_plugin: {
+        name: "cached_plugin",
+        transport: "stdio",
+        command: "/nonexistent/should-never-spawn",
+        args: [],
+        configHash: "hash-cached-1",
+        _meta: {
+          enabledInIde: true,
+          mcpCacheDir: cacheDir,
+          pluginDescription: "Cached IDE plugin",
+        },
+      },
+      oauth_http: {
+        name: "oauth_http",
+        transport: "http",
+        url: `http://127.0.0.1:${port}/mcp`,
+        headers: {},
+        timeoutMs: 3000,
+        configHash: "hash-oauth-1",
+        _meta: {
+          enabledInIde: false,
+          pluginDescription: "OAuth HTTP server",
+        },
+      },
+      live_mock: {
+        name: "live_mock",
+        transport: "stdio",
+        command: process.execPath,
+        args: [MOCK_SERVER],
+        env: {},
+        timeoutMs: 10000,
+        configHash: "hash-live-1",
+        _meta: {
+          enabledInIde: false,
+          pluginDescription: "Offloaded live mock server",
+        },
+      },
+    },
+  };
+
+  const pool = new UpstreamPool(config.servers);
+  const probedServers = [];
+  const origListTools = pool.listTools.bind(pool);
+  pool.listTools = async (name) => {
+    probedServers.push(name);
+    return origListTools(name);
+  };
+
+  try {
+    const meta1 = await syncCatalog(home, pool, { config, rosterPath });
+    assert.equal(meta1.errors.length, 0, `Unexpected sync errors: ${JSON.stringify(meta1.errors)}`);
+
+    // Cached plugin read with 0 spawns, App-only UI tool filtered out, instructions preserved
+    assert.ok(!probedServers.includes("cached_plugin"), "cached_plugin must not spawn/probe");
+    assert.equal(meta1.serverMeta.cached_plugin.status, "ok");
+    assert.equal(meta1.serverMeta.cached_plugin.source, "agy-cache");
+    assert.equal(meta1.serverMeta.cached_plugin.toolCount, 1);
+    assert.equal(meta1.serverMeta.cached_plugin.instructions, "Cached instructions for testing.");
+    assert.ok(fs.existsSync(path.join(home, "servers", "cached_plugin", "toolA.ts")));
+    assert.ok(!fs.existsSync(path.join(home, "servers", "cached_plugin", "renderWidget.ts")));
+
+    // OAuth 401 server gracefully marked as oauth-keep-native
+    assert.equal(meta1.serverMeta.oauth_http.status, "oauth-keep-native");
+    assert.equal(meta1.serverMeta.oauth_http.toolCount, 0);
+
+    // Live mock probed once
+    assert.deepEqual(
+      probedServers.filter((s) => s === "live_mock"),
+      ["live_mock"]
+    );
+    assert.equal(meta1.serverMeta.live_mock.status, "ok");
+    assert.equal(meta1.serverMeta.live_mock.toolCount, 3);
+
+    // Incremental configHash sync skips probing live_mock and oauth_http on 2nd run
+    const probeCountBefore = probedServers.length;
+    const meta2 = await syncCatalog(home, pool, { config, rosterPath });
+    assert.equal(probedServers.length, probeCountBefore, "Incremental sync should skip unchanged servers");
+    assert.equal(meta2.toolCount, meta1.toolCount);
+
+    // AGENTS.md roster includes offloaded live_mock, excludes IDE-owned cached_plugin & OAuth server
+    const rosterContent = fs.readFileSync(rosterPath, "utf8");
+    assert.match(rosterContent, /<!-- CODEMODE_ROSTER:START -->/);
+    assert.match(rosterContent, /`live_mock` \(3 tools\)/);
+    assert.doesNotMatch(rosterContent, /`cached_plugin`/);
+    assert.doesNotMatch(rosterContent, /`oauth_http`/);
+
+    // updateRosterFile is idempotent when content has not changed
+    assert.equal(updateRosterFile(rosterPath, meta2), false, "Roster update should be idempotent");
+  } finally {
+    await pool.closeAll();
+    await new Promise((resolve) => oauthServer.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("12. BM25 search, keepPluginSkills + prune, UpstreamPool idle reaper, and node-permission + extraSecrets", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-t12-"));
+  const home = makeTempHome({ includeNative: false });
+  const fakeUserHome = path.join(root, "user-home");
+  const pluginsDir = path.join(fakeUserHome, ".gemini", "config", "plugins");
+  const skillfulDir = path.join(pluginsDir, "skillful-plugin");
+  fs.mkdirSync(path.join(skillfulDir, "skills", "my-skill"), { recursive: true });
+  fs.mkdirSync(path.join(skillfulDir, "rules"), { recursive: true });
+  fs.writeFileSync(path.join(skillfulDir, "skills", "my-skill", "SKILL.md"), "# My Skill\n", "utf8");
+  fs.writeFileSync(path.join(skillfulDir, "rules", "warn.md"), "# Rule\n", "utf8");
+
+  const pool = new UpstreamPool(loadServersConfig(home));
+  const reaperPool = new UpstreamPool(loadServersConfig(home), { idleTimeoutMs: 50 });
+
+  try {
+    await syncCatalog(home, pool);
+
+    // 1. BM25 search, detail: "names", serverOverview
+    const searchNames = searchCatalog(home, { query: "list items", detail: "names" });
+    assert.ok(searchNames.tools.length >= 1);
+    assert.equal(searchNames.tools[0].tool, "list_items", "Exact/multi-term query ranks list_items first");
+    assert.deepEqual(Object.keys(searchNames.tools[0]).sort(), ["fn", "importPath", "server", "tool"]);
+    assert.ok(Array.isArray(searchNames.serverOverview));
+    const mockOverview = searchNames.serverOverview.find((s) => s.server === "mock");
+    assert.equal(mockOverview?.status, "ok");
+    assert.equal(mockOverview?.toolCount, 3);
+
+    const searchExact = searchCatalog(home, { query: "get item", detail: "names" });
+    assert.equal(searchExact.tools[0].tool, "get_item");
+
+    // 2. keepPluginSkills + rules/ warning + --prune
+    const keepRes = keepPluginSkills("skillful-plugin", { userHome: fakeUserHome });
+    assert.deepEqual(keepRes.added, ["~/.gemini/config/plugins/skillful-plugin/skills"]);
+    assert.equal(keepRes.warnings.length, 1, "Warns when rules/ or hooks exist");
+
+    const skillsDoc = JSON.parse(fs.readFileSync(keepRes.skillsJsonPath, "utf8"));
+    skillsDoc.entries.push({ path: "~/.gemini/config/plugins/stale-missing-plugin/skills" });
+    fs.writeFileSync(keepRes.skillsJsonPath, JSON.stringify(skillsDoc, null, 2) + "\n", "utf8");
+
+    const pruneRes = keepPluginSkills(undefined, { userHome: fakeUserHome, prune: true });
+    assert.deepEqual(pruneRes.removed, ["~/.gemini/config/plugins/stale-missing-plugin/skills"]);
+    const afterPrune = JSON.parse(fs.readFileSync(keepRes.skillsJsonPath, "utf8"));
+    assert.deepEqual(afterPrune.entries, [{ path: "~/.gemini/config/plugins/skillful-plugin/skills" }]);
+
+    // 3. UpstreamPool idle reaper closes idle stdio client
+    const tools = await reaperPool.listTools("mock");
+    assert.equal(tools.length, 3);
+    assert.equal(reaperPool.clients.has("mock"), true);
+
+    const deadline = Date.now() + 3000;
+    while (reaperPool.clients.has("mock") && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(reaperPool.clients.has("mock"), false, "Idle reaper should close idle stdio client");
+
+    // 4. node-permission fallback blocks reading servers.json & redacts extraSecrets
+    const secretVal = "my-custom-api-secret-9999";
+    const res = await executeInSandbox({
+      home,
+      pool,
+      forceNoBwrap: true,
+      extraSecrets: [secretVal],
+      code: `
+        import fs from "node:fs";
+        let blockedCode = "DID_NOT_BLOCK";
+        try {
+          fs.readFileSync(${JSON.stringify(path.join(home, "servers.json"))}, "utf8");
+        } catch (err) {
+          blockedCode = err?.code || String(err);
+        }
+        console.log(JSON.stringify({ blockedCode, leaked: ${JSON.stringify(secretVal)} }));
+      `,
+    });
+    assert.equal(res.ok, true, `Sandbox execution failed: ${res.stderr}`);
+    assert.equal(res.sandboxMode, "node-permission");
+    assert.match(res.stdout, /ERR_ACCESS_DENIED/);
+    assert.ok(!res.stdout.includes(secretVal), "extraSecrets must be redacted from stdout");
+    assert.match(res.stdout, /\[REDACTED\]/);
+  } finally {
+    await pool.closeAll();
+    await reaperPool.closeAll();
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

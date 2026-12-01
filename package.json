@@ -1,0 +1,29 @@
+{
+  "name": "agy-codemode",
+  "version": "0.3.0",
+  "description": "Zero-dependency Anthropic-style Code Execution with MCP plugin for Google Antigravity 2.x.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agy-codemode": "./plugin/bin/agy-codemode.mjs"
+  },
+  "scripts": {
+    "test": "AGY_CODEMODE_NO_DISCOVERY=1 node --test plugin/tests/*.test.mjs",
+    "doctor": "node plugin/bin/agy-codemode.mjs doctor",
+    "discover": "node plugin/bin/agy-codemode.mjs discover",
+    "sync": "node plugin/bin/agy-codemode.mjs sync",
+    "list": "node plugin/bin/agy-codemode.mjs list"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "code-mode",
+    "sandbox",
+    "bubblewrap",
+    "ai-agents",
+    "typescript"
+  ]
+}
