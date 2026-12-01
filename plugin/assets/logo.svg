@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bg" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0f172a"/>
       <stop offset="100%" stop-color="#1e293b"/>
     </linearGradient>
@@ -10,8 +11,8 @@
       <stop offset="100%" stop-color="#10b981"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)" stroke="url(#accent)" stroke-width="4"/>
-  <path d="M46 44L28 64L46 84" stroke="#38bdf8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M82 44L100 64L82 84" stroke="#10b981" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M70 36L58 92" stroke="url(#accent)" stroke-width="8" stroke-linecap="round"/>
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="url(#bg)" stroke="url(#accent)" stroke-width="4"/>
+  <path d="M48 46L32 64L48 82" stroke="#38bdf8" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M80 46L96 64L80 82" stroke="#10b981" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M70 38L58 90" stroke="url(#accent)" stroke-width="7.5" stroke-linecap="round"/>
 </svg>

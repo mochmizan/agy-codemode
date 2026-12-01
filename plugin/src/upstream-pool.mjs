@@ -66,10 +66,14 @@ class StdioMCPClient {
         await this.close();
 
         const env = { ...process.env, ...this.spec.env };
+        const needsWinShell =
+          process.platform === "win32" && /\.(cmd|bat)$/i.test(String(this.spec.command || ""));
         this.proc = spawn(this.spec.command, this.spec.args, {
           cwd: this.spec.cwd,
           env,
           stdio: ["pipe", "pipe", "pipe"],
+          shell: needsWinShell,
+          windowsHide: true,
         });
 
         this.stderrChunks = [];

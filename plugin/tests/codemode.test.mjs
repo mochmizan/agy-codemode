@@ -337,14 +337,14 @@ test("6. Built-in native server (readFile, writeFile, editFile, runCommand, mana
 
         const syncCmd = (await runCommand({ CommandLine: "echo hello-native", Cwd: ${JSON.stringify(workDir)} })) as any;
 
-        // Background task: read one line from stdin, echo it, then wait until killed
+        // Background task: read one line from stdin, echo it, then wait until killed (cross-platform)
         const bgCmd = (await runCommand({
-          CommandLine: "read line; echo GOT:$line; sleep 30",
+          CommandLine: ${JSON.stringify(`"${process.execPath}" -e "process.stdin.setEncoding('utf8');let b='';process.stdin.on('data',function(c){b+=c;const i=b.indexOf(String.fromCharCode(10));if(i!==-1){console.log('GOT:'+b.slice(0,i).trim());setTimeout(function(){},30000);}});"` )},
           IsDaemon: true,
         })) as any;
 
         await manageTask({ Action: "send_input", TaskId: bgCmd.taskId, Input: "ping123\\n" });
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 400));
         const statusRes = (await manageTask({ Action: "status", TaskId: bgCmd.taskId })) as any;
         const listRes = (await manageTask({ Action: "list" })) as any;
         const killRes = (await manageTask({ Action: "kill", TaskId: bgCmd.taskId })) as any;
@@ -656,7 +656,11 @@ test("10. Antigravity plugin discovery, JSONC, placeholders, self/meta exclusion
   );
 
   // 4. Symlink to real agy-codemode plugin root (canonical self-recursion check)
-  fs.symlinkSync(realSelfRoot, path.join(pluginsDir, "my-codemode-alias"));
+  fs.symlinkSync(
+    realSelfRoot,
+    path.join(pluginsDir, "my-codemode-alias"),
+    process.platform === "win32" ? "junction" : "dir"
+  );
 
   // IDE config: alpha-skills disabled, beta-pure enabled
   fs.writeFileSync(
@@ -938,7 +942,7 @@ test("12. BM25 search, keepPluginSkills + prune, UpstreamPool idle reaper, and n
     }
     assert.equal(reaperPool.clients.has("mock"), false, "Idle reaper should close idle stdio client");
 
-    // 4. node-permission fallback blocks reading servers.json & redacts extraSecrets
+    // 4. node-permission fallback blocks reading servers.json, allows ./workspace writes (symlinked on macOS/Win), & redacts extraSecrets
     const secretVal = "my-custom-api-secret-9999";
     const res = await executeInSandbox({
       home,
@@ -953,12 +957,15 @@ test("12. BM25 search, keepPluginSkills + prune, UpstreamPool idle reaper, and n
         } catch (err) {
           blockedCode = err?.code || String(err);
         }
-        console.log(JSON.stringify({ blockedCode, leaked: ${JSON.stringify(secretVal)} }));
+        fs.writeFileSync("./workspace/no-bwrap-write.txt", "ok-no-bwrap", "utf8");
+        const wrote = fs.readFileSync("./workspace/no-bwrap-write.txt", "utf8");
+        console.log(JSON.stringify({ blockedCode, wrote, leaked: ${JSON.stringify(secretVal)} }));
       `,
     });
     assert.equal(res.ok, true, `Sandbox execution failed: ${res.stderr}`);
     assert.equal(res.sandboxMode, "node-permission");
     assert.match(res.stdout, /ERR_ACCESS_DENIED/);
+    assert.match(res.stdout, /ok-no-bwrap/);
     assert.ok(!res.stdout.includes(secretVal), "extraSecrets must be redacted from stdout");
     assert.match(res.stdout, /\[REDACTED\]/);
   } finally {

@@ -310,11 +310,19 @@ export class NativeServerClient {
 
     const taskId = `task-${this.nextTaskId++}`;
     const startedAt = Date.now();
-    const proc = spawn("bash", ["-c", commandLine], {
-      cwd,
-      env: process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const isWin = process.platform === "win32";
+    const proc = isWin
+      ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", commandLine], {
+          cwd,
+          env: process.env,
+          stdio: ["pipe", "pipe", "pipe"],
+          windowsHide: true,
+        })
+      : spawn("bash", ["-c", commandLine], {
+          cwd,
+          env: process.env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
 
     const task = {
       taskId,

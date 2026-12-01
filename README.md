@@ -7,11 +7,11 @@
 Zero-dependency Anthropic-style **Code Execution with MCP** plugin for Google Antigravity 2.x.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/mochmizan/agy-codemode/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mochmizan/agy-codemode/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.3.0-2A5E76?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-2A5E76?style=flat-square)](CHANGELOG.md)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20npm%20packages-10b981?style=flat-square)](#development--testing)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-3b82f6?style=flat-square)](#requirements)
 [![License](https://img.shields.io/badge/license-MIT-6366f1?style=flat-square)](LICENSE)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS-0ea5e9?style=flat-square)](#security--sandbox-model)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-0ea5e9?style=flat-square)](#security--sandbox-model)
 
 [Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Security](#security--sandbox-model) · [Development](#development--testing)
 
@@ -35,7 +35,7 @@ Traditional MCP setups inject every connected server's tool list and JSON schema
 - **Zero External Dependencies:** Pure Node.js 22 ESM using native TypeScript stripping (`--experimental-strip-types`), `node:test`, and `node:net`.
 - **Antigravity Customizations & Marketplace Auto-Discovery:** Read-only scanner for `~/.gemini/config/plugins/` (`plugin.json` JSONC + `mcp_config.json`) and `~/.gemini/config/config.json`, expanding `${PLUGIN_ROOT}`, `${PLUGIN_DATA}`, `${userHome}`, and `${env:VAR:-default}`.
 - **Zero-Spawn Schema Fast-Path:** Reads Antigravity's existing `~/.gemini/antigravity/mcp/<plugin>_<server>/` cache for IDE-enabled plugins without spawning duplicate stdio processes or hitting file locks.
-- **Auto-Managed Server Roster (`AGENTS.md`):** Maintains a compact `<!-- CODEMODE_ROSTER:START/END -->` block (~15 tokens/server) so disabled/offloaded plugins remain discoverable without bloating `<mcp_servers>`.
+- **Hook-Driven Per-Project Roster (`SessionStart` + `PreInvocation`):** Keeps `AGENTS.md` 100% static while injecting a compact workspace-aware server list (~15 tokens/server) at Step 0 and re-anchoring automatically after `/compact` or config changes.
 - **Zero-Symlink Skill Preservation (`keep-skills`):** Keeps `skills/` from disabled MCP plugins active via Antigravity's official `~/.gemini/config/skills.json` without editing `config.json`.
 - **Smart Safety Classification:** Automatically skips self-recursion / meta-plugins, detects OAuth-protected HTTP servers (`401` → `oauth-keep-native`), and preserves MCP App UI tools (`_meta.ui.resourceUri` → `mcp-app-ui`).
 - **Pre-Imported `native` Globals:** `readFile`, `runCommand`, `manageTask`, `writeFile`, and `editFile` are pre-imported in `codemode_execute` for multi-file audits, grep/filter pipelines, and batched test runs, while hybrid routing keeps user-facing edits on native Antigravity tools for Undo/diff UI support.
@@ -77,6 +77,16 @@ cd ~/agy-codemode
 ```
 
 The installer symlinks `./plugin` to `~/.gemini/config/plugins/agy-codemode` and runs `doctor` to verify your environment. It never modifies `~/.gemini/config/config.json`.
+
+### Quick Install (Windows PowerShell)
+
+```powershell
+git clone https://github.com/mochmizan/agy-codemode.git "$HOME\agy-codemode"
+cd "$HOME\agy-codemode"
+.\install.ps1
+```
+
+Uses an NTFS directory junction (`New-Item -ItemType Junction`, no Admin or Developer Mode required) and runs under Node `--permission` with Windows named-pipe IPC.
 
 ### Manual Install
 

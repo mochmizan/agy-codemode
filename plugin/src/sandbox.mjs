@@ -4,6 +4,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { ensureLayout, getCodemodeHome } from "./config.mjs";
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
@@ -31,6 +32,13 @@ function getRealNodePaths() {
 
 export function probeBwrap() {
   if (cachedBwrapSupport !== null) return cachedBwrapSupport;
+  if (process.platform !== "linux") {
+    cachedBwrapSupport = {
+      available: false,
+      error: `bubblewrap is Linux-only (current platform: ${process.platform})`,
+    };
+    return cachedBwrapSupport;
+  }
   const { realNode, bindDir } = getRealNodePaths();
   const res = spawnSync(
     "bwrap",
@@ -178,9 +186,11 @@ function startIpcServer(sockPath, token, pool, maxCalls, callLog, serverSpecs = 
 
     server.on("error", reject);
     server.listen(sockPath, () => {
-      try {
-        fs.chmodSync(sockPath, 0o600);
-      } catch {}
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(sockPath, 0o600);
+        } catch {}
+      }
       resolve(server);
     });
   });
@@ -207,10 +217,11 @@ export async function executeInSandbox({
   const effectiveTimeout = Math.max(1000, Math.min(MAX_TIMEOUT_MS, Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
   const effectiveMaxCalls = Math.max(1, Math.min(500, Number(maxCalls) || DEFAULT_MAX_CALLS));
 
+  const isWin = process.platform === "win32";
   const runId = crypto.randomBytes(8).toString("hex");
   const token = crypto.randomBytes(24).toString("hex");
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), `agy-cm-${runId}-`));
-  const sockPath = path.join(runDir, "ipc.sock");
+  const sockPath = isWin ? `\\\\.\\pipe\\agy-cm-${runId}` : path.join(runDir, "ipc.sock");
   const entryHostPath = path.join(runDir, "entry.mts");
   const preloadHostPath = path.join(runDir, "preload.mjs");
   const callLog = [];
@@ -317,16 +328,18 @@ export async function executeInSandbox({
       const realRuntimeDir = canon(p.runtimeDir);
       const realWorkspaceDir = canon(p.workspaceDir);
       const realSkillsDir = canon(p.skillsDir);
-      const realSockPath = path.join(realRunDir, path.basename(sockPath));
+      const realSockPath = isWin ? sockPath : path.join(realRunDir, path.basename(sockPath));
       const realPreloadPath = path.join(realRunDir, path.basename(preloadHostPath));
       const realEntryPath = path.join(realRunDir, path.basename(entryHostPath));
+      const realWorkspaceLink = path.join(realRunDir, "workspace");
+      const dirLinkType = isWin ? "junction" : "dir";
 
-      // Create a clean working view in realRunDir via symlinks
-      fs.symlinkSync(realPkgJson, path.join(realRunDir, "package.json"));
-      fs.symlinkSync(realServersDir, path.join(realRunDir, "servers"));
-      fs.symlinkSync(realRuntimeDir, path.join(realRunDir, "runtime"));
-      fs.symlinkSync(realSkillsDir, path.join(realRunDir, "skills"));
-      fs.symlinkSync(realWorkspaceDir, path.join(realRunDir, "workspace"));
+      // Create a clean working view in realRunDir (copy small package.json to avoid Windows file-symlink privilege requirements)
+      fs.copyFileSync(realPkgJson, path.join(realRunDir, "package.json"));
+      fs.symlinkSync(realServersDir, path.join(realRunDir, "servers"), dirLinkType);
+      fs.symlinkSync(realRuntimeDir, path.join(realRunDir, "runtime"), dirLinkType);
+      fs.symlinkSync(realSkillsDir, path.join(realRunDir, "skills"), dirLinkType);
+      fs.symlinkSync(realWorkspaceDir, realWorkspaceLink, dirLinkType);
 
       cmd = realNode;
       args = [
@@ -338,13 +351,16 @@ export async function executeInSandbox({
         `--allow-fs-read=${realWorkspaceDir}`,
         `--allow-fs-read=${realSkillsDir}`,
         `--allow-fs-write=${realWorkspaceDir}`,
-        `--allow-fs-write=${realSockPath}`,
-        `--import=${realPreloadPath}`,
+        `--allow-fs-write=${realWorkspaceLink}`,
+        ...(isWin ? [] : [`--allow-fs-write=${realSockPath}`]),
+        `--import=${pathToFileURL(realPreloadPath).href}`,
         realEntryPath,
       ];
       cwd = realRunDir;
       env = {
-        PATH: "/usr/local/bin:/usr/bin:/bin",
+        ...(isWin
+          ? { SystemRoot: process.env.SystemRoot || "C:\\Windows" }
+          : { PATH: "/usr/local/bin:/usr/bin:/bin" }),
         AGY_CODEMODE_SOCK: realSockPath,
         AGY_CODEMODE_TOKEN: token,
         CODEMODE_WORKSPACE: realWorkspaceDir,
@@ -357,6 +373,7 @@ export async function executeInSandbox({
         cwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
       });
 
       const stdoutChunks = [];
@@ -427,6 +444,11 @@ export async function executeInSandbox({
   } finally {
     if (ipcServer) {
       await new Promise((r) => ipcServer.close(() => r()));
+    }
+    for (const linkName of ["servers", "runtime", "skills", "workspace"]) {
+      try {
+        fs.unlinkSync(path.join(runDir, linkName));
+      } catch {}
     }
     try {
       fs.rmSync(runDir, { recursive: true, force: true });
