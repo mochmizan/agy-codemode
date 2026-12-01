@@ -312,10 +312,11 @@ export class NativeServerClient {
     const startedAt = Date.now();
     const isWin = process.platform === "win32";
     const proc = isWin
-      ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", commandLine], {
+      ? spawn(commandLine, {
           cwd,
           env: process.env,
           stdio: ["pipe", "pipe", "pipe"],
+          shell: true,
           windowsHide: true,
         })
       : spawn("bash", ["-c", commandLine], {

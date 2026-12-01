@@ -307,6 +307,24 @@ test("6. Built-in native server (readFile, writeFile, editFile, runCommand, mana
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-native-"));
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-work-"));
   const targetFile = path.join(workDir, "nested", "sample.txt");
+  const bgHelperPath = path.join(workDir, "bg-echo.mjs");
+  fs.writeFileSync(
+    bgHelperPath,
+    [
+      'process.stdin.setEncoding("utf8");',
+      'let buf = "";',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk;',
+      '  const idx = buf.indexOf("\\n");',
+      '  if (idx !== -1) {',
+      '    console.log("GOT:" + buf.slice(0, idx).trim());',
+      '    setTimeout(() => {}, 30000);',
+      '  }',
+      '});',
+      "",
+    ].join("\n"),
+    "utf8"
+  );
   ensureLayout(home);
   const pool = new UpstreamPool(loadServersConfig(home));
 
@@ -339,7 +357,7 @@ test("6. Built-in native server (readFile, writeFile, editFile, runCommand, mana
 
         // Background task: read one line from stdin, echo it, then wait until killed (cross-platform)
         const bgCmd = (await runCommand({
-          CommandLine: ${JSON.stringify(`"${process.execPath}" -e "process.stdin.setEncoding('utf8');let b='';process.stdin.on('data',function(c){b+=c;const i=b.indexOf(String.fromCharCode(10));if(i!==-1){console.log('GOT:'+b.slice(0,i).trim());setTimeout(function(){},30000);}});"` )},
+          CommandLine: ${JSON.stringify(`"${process.execPath}" "${bgHelperPath}"`)},
           IsDaemon: true,
         })) as any;
 
@@ -697,7 +715,7 @@ test("10. Antigravity plugin discovery, JSONC, placeholders, self/meta exclusion
     assert.equal(resAll.servers["agy-codemode"], undefined, "self excluded");
 
     const alphaSpec = resAll.servers["alpha-skills"];
-    assert.equal(alphaSpec.args[0], path.join(fs.realpathSync(alphaDir), "server.mjs"));
+    assert.equal(path.resolve(alphaSpec.args[0]), path.join(fs.realpathSync(alphaDir), "server.mjs"));
     assert.equal(alphaSpec.env.API_SECRET, testSecret);
     assert.equal(alphaSpec._meta.bucket, "skills+mcp");
     assert.equal(alphaSpec._meta.enabledInIde, false);
