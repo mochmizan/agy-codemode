@@ -2,6 +2,26 @@
 
 All notable changes to `agy-codemode` are documented in this file.
 
+## [0.4.0] - 2026-12-01
+
+### Added
+- **Hook-Driven Progressive-Disclosure Roster (`plugin/hooks.json`, `hooks/session-start.mjs`, `hooks/pre-invocation.mjs`):**
+  - `SessionStart` injects a compact 1-line-per-server workspace roster at Step 0 (~20ms local JSON read, zero MCP spawning, returns `{}` when empty).
+  - `PreInvocation` is a 0-token no-op on normal turns (preserving prefix prompt caching) and automatically re-injects the roster after `/compact` `CHECKPOINT` steps or mid-session config edits.
+- **Per-Project MCP Scoping (`<workspace>/.agents/codemode.json`):**
+  - Supports `optIn: true`, explicit `description`, and `${WORKSPACE}` expansion in global `~/.gemini/codemode/servers.json`.
+  - Supports `enable`, `disable`, and project-local `mcpServers` in `<workspace>/.agents/codemode.json` with a `trustedWorkspaces` / `trustProjectServers` security guardrail (matching Claude Code's `.mcp.json` trust model).
+  - Automatically skips servers requiring `${WORKSPACE}` when no workspace is active.
+- **Multi-Window Isolation & Conversation-Scoped Spill Logs:**
+  - `active-session.json` tracks sessions per workspace (`byWorkspace`) and per conversation (`byConversation`).
+  - Truncated `codemode_execute` outputs spill into `<artifactDirectoryPath>/scratch/codemode-runs/*.log` so deleting a conversation deletes its spill logs automatically (with `~/.gemini/codemode/runs/` fallback outside conversations).
+  - `UpstreamPool` keys project-scoped clients by `serverName@configHash` so concurrent workspaces keep warm LSP/DB servers without colliding.
+- **Prompt-Injection-Safe Roster Summaries (`synthesizeServerSummary`):** Uses explicit `description` → plugin `description` → auto-synthesized top tool names (never dumps raw upstream `instructions`).
+
+### Changed
+- **`plugin/rules/AGENTS.md` is now 100% static:** Removed `<!-- CODEMODE_ROSTER:START/END -->` mutation during `sync` so git checkouts stay permanently clean.
+- Added optional `workspace` parameter to `codemode_search` and `codemode_execute` and `--workspace` flag to CLI `sync`.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

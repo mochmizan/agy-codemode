@@ -106,11 +106,11 @@ export function parseJsonc(raw) {
   return JSON.parse(stripJsoncComments(raw));
 }
 
-const PLACEHOLDER_RE = /\$\{(PLUGIN_ROOT|PLUGIN_DATA|userHome|env:([^:}]+))(?::-([^}]*))?\}/g;
+const PLACEHOLDER_RE = /\$\{(PLUGIN_ROOT|PLUGIN_DATA|WORKSPACE|userHome|env:([^:}]+))(?::-([^}]*))?\}/g;
 
 /**
- * Recursively expand `${PLUGIN_ROOT}`, `${PLUGIN_DATA}`, `${userHome}`, and
- * `${env:VAR}` (with optional `:-fallback`) in strings, arrays, and objects.
+ * Recursively expand `${PLUGIN_ROOT}`, `${PLUGIN_DATA}`, `${WORKSPACE}`,
+ * `${userHome}`, and `${env:VAR}` (with optional `:-fallback`) in strings, arrays, and objects.
  */
 export function expandPlaceholders(value, ctx = {}) {
   const userHome = ctx.userHome ?? os.homedir();
@@ -123,6 +123,8 @@ export function expandPlaceholders(value, ctx = {}) {
         resolved = ctx.pluginRoot;
       } else if (key === "PLUGIN_DATA") {
         resolved = ctx.pluginData;
+      } else if (key === "WORKSPACE") {
+        resolved = ctx.workspaceDir;
       } else if (key === "userHome") {
         resolved = userHome;
       } else if (envVar) {

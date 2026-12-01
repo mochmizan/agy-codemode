@@ -295,6 +295,95 @@ export function generateServerStubs(home, serverName, tools, { slug, instruction
 const ROSTER_START = "<!-- CODEMODE_ROSTER:START -->";
 const ROSTER_END = "<!-- CODEMODE_ROSTER:END -->";
 
+/**
+ * Builds a concise, prompt-injection-safe 1-line summary for a server:
+ * 1. Explicit `description` (from servers.json, .agents/codemode.json, or plugin.json)
+ * 2. Auto-synthesized sample of its tool names (never raw upstream `instructions`)
+ */
+export function synthesizeServerSummary(info, serverTools = [], maxChars = 110) {
+  const explicit = String(info?.description || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (explicit) {
+    return explicit.length > maxChars ? `${explicit.slice(0, maxChars - 3)}...` : explicit;
+  }
+
+  const names = (serverTools || [])
+    .map((t) => t?.toolName || t?.name || "")
+    .filter(Boolean);
+  if (names.length > 0) {
+    const sample = names.slice(0, 6).join(", ");
+    const suffix = names.length > 6 ? ", ..." : "";
+    const text = `tools: ${sample}${suffix}`;
+    return text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
+  }
+
+  return "";
+}
+
+/**
+ * Formats a compact progressive-disclosure roster for SessionStart injection.
+ * Lists active offloaded & project-scoped MCP servers (no schemas, no instructions walls).
+ * Returns "" if no offloaded/project MCPs are active.
+ */
+export function formatRosterText(catalog, cfg = null, { workspaceDir = "", maxServers = 15 } = {}) {
+  const serverMeta = catalog?.serverMeta || {};
+  const cfgServers = cfg?.servers || {};
+  const toolsByServer = new Map();
+  for (const t of catalog?.tools || []) {
+    if (!toolsByServer.has(t.server)) toolsByServer.set(t.server, []);
+    toolsByServer.get(t.server).push(t);
+  }
+
+  const activeNames = cfg
+    ? Object.keys(cfgServers).filter((n) => n !== "native")
+    : Object.keys(serverMeta).filter((n) => n !== "native");
+
+  const entries = [];
+  for (const name of activeNames.sort((a, b) => a.localeCompare(b))) {
+    const spec = cfgServers[name];
+    const info = serverMeta[name];
+    const enabledInIde = Boolean(spec?.enabledInIde ?? info?.enabledInIde);
+    if (enabledInIde) continue;
+    if (info && info.status && info.status !== "ok" && !spec) continue;
+
+    const synced = Boolean(info && info.status === "ok");
+    const count = synced && Number.isFinite(info.toolCount) ? info.toolCount : null;
+    const scopeTag = spec?.scope === "project" ? ", project" : "";
+    const syncTag = synced ? "" : ", not synced yet";
+    const metaLabel =
+      count !== null
+        ? `${count} ${count === 1 ? "tool" : "tools"}${scopeTag}`
+        : `lazy${scopeTag}${syncTag}`;
+
+    const summary = synthesizeServerSummary(
+      { description: spec?.description || info?.description || "" },
+      toolsByServer.get(name) || []
+    );
+
+    entries.push(summary ? `- \`${name}\` (${metaLabel}): ${summary}` : `- \`${name}\` (${metaLabel})`);
+  }
+
+  const untrusted = Array.isArray(cfg?.untrustedProjectServers) ? cfg.untrustedProjectServers : [];
+  if (entries.length === 0 && untrusted.length === 0) return "";
+
+  const header = workspaceDir
+    ? `[agy-codemode] Workspace: ${workspaceDir}\nAvailable offloaded MCPs (use \`codemode_search\` to load signatures):`
+    : `[agy-codemode] Available offloaded MCPs (use \`codemode_search\` to load signatures):`;
+
+  const shown = entries.slice(0, maxServers);
+  const lines = [header, ...shown];
+  if (entries.length > shown.length) {
+    lines.push(`- ... and ${entries.length - shown.length} more (search with \`codemode_search\`)`);
+  }
+  if (untrusted.length > 0) {
+    lines.push(
+      `Note: Project \`.agents/codemode.json\` defines untrusted MCPs (${untrusted.join(", ")}) — skipped. Add this workspace to \`trustedWorkspaces\` in \`~/.gemini/codemode/servers.json\` to enable.`
+    );
+  }
+  return lines.join("\n");
+}
+
 export function updateRosterFile(rosterPath, catalog) {
   if (!rosterPath || !fs.existsSync(rosterPath)) return false;
   const content = fs.readFileSync(rosterPath, "utf8");
@@ -303,6 +392,11 @@ export function updateRosterFile(rosterPath, catalog) {
   if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) return false;
 
   const serverMeta = catalog?.serverMeta || {};
+  const toolsByServer = new Map();
+  for (const t of catalog?.tools || []) {
+    if (!toolsByServer.has(t.server)) toolsByServer.set(t.server, []);
+    toolsByServer.get(t.server).push(t);
+  }
   const offloaded = Object.entries(serverMeta)
     .filter(([name, info]) => info?.status === "ok" && name !== "native" && !info?.enabledInIde)
     .sort(([a], [b]) => a.localeCompare(b));
@@ -315,10 +409,7 @@ export function updateRosterFile(rosterPath, catalog) {
 
     for (const [name, info] of offloaded) {
       if (lines.length >= 29) break;
-      const rawDesc = String(info.description || info.instructions || "")
-        .replace(/\s+/g, " ")
-        .trim();
-      const desc = rawDesc.length > 100 ? `${rawDesc.slice(0, 97)}...` : rawDesc;
+      const desc = synthesizeServerSummary(info, toolsByServer.get(name) || [], 100);
       const count = Number.isFinite(info.toolCount) ? info.toolCount : 0;
       const line = desc
         ? `- \`${name}\` (${count} tools): ${desc}`

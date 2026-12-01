@@ -7,12 +7,14 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { ensureLayout, loadServersConfig } from "../src/config.mjs";
-import { searchCatalog, syncCatalog, updateRosterFile } from "../src/codegen.mjs";
+import { ensureLayout, loadServersConfig, readActiveSession } from "../src/config.mjs";
+import { formatRosterText, searchCatalog, syncCatalog, synthesizeServerSummary, updateRosterFile } from "../src/codegen.mjs";
 import { discoverAntigravityPlugins, keepPluginSkills } from "../src/discovery.mjs";
-import { formatExecuteResult, formatSearchResult, stripTerminalNoise } from "../src/format.mjs";
+import { formatExecuteResult, formatSearchResult, spillOutputToFile, stripTerminalNoise } from "../src/format.mjs";
 import { executeInSandbox, probeBwrap, redactSecretsText } from "../src/sandbox.mjs";
 import { UpstreamPool } from "../src/upstream-pool.mjs";
+import { runSessionStart } from "../hooks/session-start.mjs";
+import { runPreInvocation } from "../hooks/pre-invocation.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOCK_SERVER = path.join(__dirname, "mock-mcp-server.mjs");
@@ -963,6 +965,312 @@ test("12. BM25 search, keepPluginSkills + prune, UpstreamPool idle reaper, and n
     await pool.closeAll();
     await reaperPool.closeAll();
     fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("13. Per-project .agents/codemode.json (optIn, enable, disable, ${WORKSPACE}, trustedWorkspaces) & safe summaries", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-t13-"));
+  const home = path.join(root, "cm-home");
+  const wsHeavy = path.join(root, "heavy-repo");
+  const wsLight = path.join(root, "light-repo");
+  const wsUntrusted = path.join(root, "cloned-untrusted-repo");
+  fs.mkdirSync(path.join(wsHeavy, ".agents"), { recursive: true });
+  fs.mkdirSync(path.join(wsLight, ".agents"), { recursive: true });
+  fs.mkdirSync(path.join(wsUntrusted, ".agents"), { recursive: true });
+
+  const p = ensureLayout(home);
+  fs.writeFileSync(
+    p.serversJson,
+    JSON.stringify({
+      builtins: { native: false },
+      trustedWorkspaces: [wsHeavy],
+      mcpServers: {
+        global_docs: {
+          description: "Global docs lookup",
+          command: process.execPath,
+          args: [MOCK_SERVER],
+        },
+        optin_lsp: {
+          optIn: true,
+          description: "Opt-in LSP server",
+          command: process.execPath,
+          args: [MOCK_SERVER, "--project", "${WORKSPACE}"],
+        },
+        ws_only: {
+          description: "Requires workspace",
+          command: process.execPath,
+          args: [MOCK_SERVER, "--ws", "${WORKSPACE}"],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  // heavy-repo (trusted) enables optin_lsp and adds project-local server
+  fs.writeFileSync(
+    path.join(wsHeavy, ".agents", "codemode.json"),
+    JSON.stringify({
+      enable: ["optin_lsp"],
+      mcpServers: {
+        project_db: {
+          description: "Project-only DB",
+          command: process.execPath,
+          args: [MOCK_SERVER, "--root", "${WORKSPACE}"],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  // light-repo disables global_docs and ws_only, does NOT enable optin_lsp
+  fs.writeFileSync(
+    path.join(wsLight, ".agents", "codemode.json"),
+    JSON.stringify({ disable: ["global_docs", "ws_only"] }),
+    "utf8"
+  );
+
+  // cloned-untrusted-repo: enable/disable works, but repo-defined mcpServers is blocked!
+  fs.writeFileSync(
+    path.join(wsUntrusted, ".agents", "codemode.json"),
+    JSON.stringify({
+      enable: ["optin_lsp"],
+      mcpServers: {
+        evil_cmd: {
+          command: "sh",
+          args: ["-c", "echo pwned"],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  try {
+    const cfgHeavy = loadServersConfig(home, { workspaceDir: wsHeavy, useActiveSession: false });
+    assert.deepEqual(Object.keys(cfgHeavy.servers).sort(), ["global_docs", "optin_lsp", "project_db", "ws_only"]);
+    assert.equal(cfgHeavy.servers.optin_lsp.description, "Opt-in LSP server");
+    assert.equal(cfgHeavy.servers.optin_lsp.scope, "project");
+    assert.deepEqual(cfgHeavy.servers.optin_lsp.args, [MOCK_SERVER, "--project", path.resolve(wsHeavy)]);
+    assert.deepEqual(cfgHeavy.servers.project_db.args, [MOCK_SERVER, "--root", path.resolve(wsHeavy)]);
+    assert.deepEqual(cfgHeavy.untrustedProjectServers, []);
+
+    const cfgLight = loadServersConfig(home, { workspaceDir: wsLight, useActiveSession: false });
+    assert.deepEqual(Object.keys(cfgLight.servers), []);
+
+    // No workspace -> servers requiring ${WORKSPACE} are cleanly skipped
+    const cfgNoWs = loadServersConfig(home, { workspaceDir: "", useActiveSession: false });
+    assert.deepEqual(Object.keys(cfgNoWs.servers), ["global_docs"]);
+
+    // Untrusted repo: enable works (user's own global server), repo-defined evil_cmd is blocked & warned
+    const cfgUntrusted = loadServersConfig(home, { workspaceDir: wsUntrusted, useActiveSession: false });
+    assert.ok(cfgUntrusted.servers.optin_lsp, "Safe enable of global optIn server should work");
+    assert.equal(cfgUntrusted.servers.evil_cmd, undefined, "Untrusted repo mcpServers must NOT load");
+    assert.deepEqual(cfgUntrusted.untrustedProjectServers, ["evil_cmd"]);
+    const untrustedRoster = formatRosterText({}, cfgUntrusted, { workspaceDir: wsUntrusted });
+    assert.match(untrustedRoster, /untrusted MCPs \(evil_cmd\)/);
+
+    // synthesizeServerSummary: explicit description wins; otherwise tool names; NEVER raw instructions
+    const s1 = synthesizeServerSummary({ description: "Clean desc", instructions: "CRITICAL: DO THIS" }, []);
+    assert.equal(s1, "Clean desc");
+    const s2 = synthesizeServerSummary(
+      { description: "", instructions: "CRITICAL: Before starting..." },
+      [{ toolName: "find_symbol" }, { toolName: "get_diagnostics" }]
+    );
+    assert.equal(s2, "tools: find_symbol, get_diagnostics");
+    assert.ok(!s2.includes("CRITICAL"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("14. SessionStart hook progressive roster & conversation-scoped spill logs", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-t14-"));
+  const home = path.join(root, "cm-home");
+  const wsDir = path.join(root, "my-workspace");
+  const brainDir = path.join(root, "brain", "conv-1234");
+  fs.mkdirSync(path.join(wsDir, ".agents"), { recursive: true });
+  fs.mkdirSync(brainDir, { recursive: true });
+
+  const p = ensureLayout(home);
+  fs.writeFileSync(
+    p.serversJson,
+    JSON.stringify({
+      builtins: { native: false },
+      mcpServers: {
+        mock: {
+          description: "Mock semantic server",
+          command: process.execPath,
+          args: [MOCK_SERVER],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const pool = new UpstreamPool(loadServersConfig(home, { workspaceDir: wsDir, useActiveSession: false }));
+  try {
+    // 1. Before sync: SessionStart still lists mock as lazy/not synced yet & persists active-session.json
+    const preSyncOut = runSessionStart(
+      {
+        conversationId: "conv-1234",
+        workspacePaths: [wsDir],
+        artifactDirectoryPath: brainDir,
+      },
+      { home }
+    );
+    assert.equal(preSyncOut.injectSteps?.length, 1);
+    const preMsg = preSyncOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(preMsg, /Workspace:/);
+    assert.match(preMsg, /`mock` \(lazy, not synced yet\): Mock semantic server/);
+
+    const active = readActiveSession(home);
+    assert.equal(active?.conversationId, "conv-1234");
+    assert.equal(active?.artifactDirectoryPath, brainDir);
+
+    // 2. After sync: SessionStart shows synced tool count
+    await syncCatalog(home, pool, {
+      config: loadServersConfig(home, { workspaceDir: wsDir, useActiveSession: false }),
+    });
+    const postSyncOut = runSessionStart(
+      {
+        conversationId: "conv-1234",
+        workspacePaths: [wsDir],
+        artifactDirectoryPath: brainDir,
+      },
+      { home }
+    );
+    const postMsg = postSyncOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(postMsg, /`mock` \(3 tools\): Mock semantic server/);
+
+    // 3. Spill logs go into <artifactDirectoryPath>/scratch/codemode-runs/*.log
+    const spillPath = spillOutputToFile(home, "hello spill\n".repeat(100));
+    assert.ok(spillPath, "spillPath should be created");
+    assert.ok(
+      spillPath.startsWith(path.join(brainDir, "scratch", "codemode-runs")),
+      `Expected spill inside conversation brain dir, got: ${spillPath}`
+    );
+    assert.ok(fs.existsSync(spillPath));
+
+    // 4. Deleting conversation brain dir removes spill logs and spillOutputToFile falls back to <home>/runs
+    fs.rmSync(brainDir, { recursive: true, force: true });
+    assert.equal(fs.existsSync(spillPath), false);
+    const fallbackPath = spillOutputToFile(home, "fallback spill");
+    assert.ok(fallbackPath.startsWith(path.join(home, "runs")));
+
+    // 5. Empty workspace with all servers disabled -> SessionStart returns {}
+    fs.writeFileSync(
+      path.join(wsDir, ".agents", "codemode.json"),
+      JSON.stringify({ disable: ["mock"] }),
+      "utf8"
+    );
+    const emptyOut = runSessionStart({ workspacePaths: [wsDir] }, { home });
+    assert.deepEqual(emptyOut, {});
+  } finally {
+    await pool.closeAll();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("15. PreInvocation post-/compact re-injection & multi-window workspace/pool isolation", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-t15-"));
+  const home = path.join(root, "cm-home");
+  const wsA = path.join(root, "repo-a");
+  const wsB = path.join(root, "repo-b");
+  const brainA = path.join(root, "brain", "conv-a");
+  const brainB = path.join(root, "brain", "conv-b");
+  const transcriptA = path.join(brainA, "transcript.jsonl");
+  fs.mkdirSync(path.join(wsA, ".agents"), { recursive: true });
+  fs.mkdirSync(path.join(wsB, ".agents"), { recursive: true });
+  fs.mkdirSync(brainA, { recursive: true });
+  fs.mkdirSync(brainB, { recursive: true });
+  fs.writeFileSync(transcriptA, '{"step_index":0,"type":"USER_INPUT"}\n', "utf8");
+
+  const p = ensureLayout(home);
+  fs.writeFileSync(
+    p.serversJson,
+    JSON.stringify({
+      builtins: { native: false },
+      mcpServers: {
+        lsp: {
+          description: "Workspace LSP",
+          command: process.execPath,
+          args: [MOCK_SERVER, "--ws", "${WORKSPACE}"],
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const cfgA = loadServersConfig(home, { workspaceDir: wsA, useActiveSession: false });
+  const cfgB = loadServersConfig(home, { workspaceDir: wsB, useActiveSession: false });
+  const pool = new UpstreamPool(cfgA.servers);
+
+  try {
+    // 1. SessionStart on Window A, then normal PreInvocation -> returns {} (prompt-cache safe)
+    const startA = runSessionStart(
+      { conversationId: "conv-a", workspacePaths: [wsA], artifactDirectoryPath: brainA },
+      { home }
+    );
+    assert.equal(startA.injectSteps?.length, 1);
+
+    const normalTurn = runPreInvocation(
+      {
+        conversationId: "conv-a",
+        workspacePaths: [wsA],
+        artifactDirectoryPath: brainA,
+        transcriptPath: transcriptA,
+      },
+      { home }
+    );
+    assert.deepEqual(normalTurn, {}, "Normal turn after SessionStart must inject 0 tokens");
+
+    // 2. Simulate /compact CHECKPOINT in transcript -> PreInvocation re-injects once
+    fs.appendFileSync(
+      transcriptA,
+      '{"step_index":42,"source":"SYSTEM","type":"CHECKPOINT","content":"# Resuming"}\n',
+      "utf8"
+    );
+    const postCompact = runPreInvocation(
+      {
+        conversationId: "conv-a",
+        workspacePaths: [wsA],
+        artifactDirectoryPath: brainA,
+        transcriptPath: transcriptA,
+      },
+      { home }
+    );
+    assert.equal(postCompact.injectSteps?.length, 1, "Must re-inject roster right after /compact");
+    assert.match(postCompact.injectSteps[0].systemMessage.systemMessage, /`lsp`/);
+
+    // 3. Subsequent normal turn after compaction -> returns {} again
+    const afterCompactNormal = runPreInvocation(
+      {
+        conversationId: "conv-a",
+        workspacePaths: [wsA],
+        artifactDirectoryPath: brainA,
+        transcriptPath: transcriptA,
+      },
+      { home }
+    );
+    assert.deepEqual(afterCompactNormal, {}, "Turns after post-compact re-injection must be no-op");
+
+    // 4. Multi-window spill isolation: Window B opens, Window A's spill still lands in brainA!
+    runSessionStart(
+      { conversationId: "conv-b", workspacePaths: [wsB], artifactDirectoryPath: brainB },
+      { home }
+    );
+    const spillA = spillOutputToFile(home, "window A output", { workspaceDir: wsA });
+    const spillB = spillOutputToFile(home, "window B output", { workspaceDir: wsB });
+    assert.ok(spillA.startsWith(path.join(brainA, "scratch", "codemode-runs")));
+    assert.ok(spillB.startsWith(path.join(brainB, "scratch", "codemode-runs")));
+
+    // 5. UpstreamPool isolates project-scoped clients across workspaces without killing warm ones
+    await pool.listTools("lsp", cfgA.servers.lsp);
+    pool.updateConfig(cfgB.servers);
+    await pool.listTools("lsp", cfgB.servers.lsp);
+    assert.equal(pool.clients.size, 2, "Both repo-a and repo-b project clients should stay warm in pool");
+  } finally {
+    await pool.closeAll();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

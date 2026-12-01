@@ -110,7 +110,7 @@ function resolveSkillCode(skillsDir, skillName) {
   return fs.readFileSync(filePath, "utf8");
 }
 
-function startIpcServer(sockPath, token, pool, maxCalls, callLog) {
+function startIpcServer(sockPath, token, pool, maxCalls, callLog, serverSpecs = null) {
   return new Promise((resolve, reject) => {
     const server = net.createServer((conn) => {
       conn.setEncoding("utf8");
@@ -163,7 +163,8 @@ function startIpcServer(sockPath, token, pool, maxCalls, callLog) {
       callLog.push(entry);
 
       try {
-        const result = await pool.callTool(entry.server, entry.tool, req.arguments || {});
+        const specOverride = serverSpecs?.[entry.server] || null;
+        const result = await pool.callTool(entry.server, entry.tool, req.arguments || {}, specOverride);
         entry.ok = true;
         entry.durationMs = Date.now() - started;
         reply({ ok: true, result });
@@ -194,6 +195,7 @@ export async function executeInSandbox({
   maxCalls = DEFAULT_MAX_CALLS,
   redactSecrets = true,
   extraSecrets = [],
+  serverSpecs = null,
   forceNoBwrap = false,
 }) {
   const p = ensureLayout(home);
@@ -233,7 +235,7 @@ export async function executeInSandbox({
   let ipcServer = null;
   const startedAt = Date.now();
   try {
-    ipcServer = await startIpcServer(sockPath, token, pool, effectiveMaxCalls, callLog);
+    ipcServer = await startIpcServer(sockPath, token, pool, effectiveMaxCalls, callLog, serverSpecs);
 
     const bwrapInfo = forceNoBwrap ? { available: false } : probeBwrap();
     const { realNode, bindDir } = getRealNodePaths();

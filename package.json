@@ -1,6 +1,6 @@
 {
   "name": "agy-codemode",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency Anthropic-style Code Execution with MCP plugin for Google Antigravity 2.x.",
   "type": "module",
   "license": "MIT",

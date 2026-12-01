@@ -1,7 +1,7 @@
 {
   "name": "agy-codemode",
   "displayName": "Code Mode",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Anthropic-style Code Execution with MCP for Antigravity: auto-discovers installed MCP plugins, collapses tool bloat into 2 tools (codemode_search + codemode_execute), and runs TypeScript in a bwrap + Node --permission sandbox.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

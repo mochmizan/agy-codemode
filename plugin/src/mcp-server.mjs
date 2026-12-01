@@ -1,14 +1,11 @@
 #!/usr/bin/env node
-import os from "node:os";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { ensureLayout, getCodemodeHome, loadServersConfig } from "./config.mjs";
+import { ensureLayout, getCodemodeHome, loadServersConfig, readActiveSession } from "./config.mjs";
 import { readCatalog, searchCatalog, syncCatalog } from "./codegen.mjs";
 import { formatExecuteResult, formatSearchResult } from "./format.mjs";
 import { executeInSandbox } from "./sandbox.mjs";
 import { UpstreamPool } from "./upstream-pool.mjs";
 
-const SERVER_INFO = { name: "agy-codemode", version: "0.3.0" };
+const SERVER_INFO = { name: "agy-codemode", version: "0.4.0" };
 const PROTOCOL_VERSION = "2025-03-26";
 
 const TOOLS = [
@@ -42,6 +39,10 @@ const TOOLS = [
         resync: {
           type: "boolean",
           description: "Force reconnecting to upstream MCP servers and regenerating servers/**/*.ts stubs.",
+        },
+        workspace: {
+          type: "string",
+          description: "Optional workspace path to load per-project .agents/codemode.json overrides (defaults to active session workspace).",
         },
       },
     },
@@ -85,6 +86,10 @@ const TOOLS = [
           description:
             "Max inline output UTF-8 bytes before tail-biased head+tail truncation and spill-to-file (default 6000, range 500-9500).",
         },
+        workspace: {
+          type: "string",
+          description: "Optional workspace path for per-project .agents/codemode.json MCP scoping (defaults to active session workspace).",
+        },
       },
     },
   },
@@ -93,31 +98,31 @@ const TOOLS = [
 const home = getCodemodeHome();
 ensureLayout(home);
 
-const defaultUserHome = path.join(os.homedir(), ".gemini", "codemode");
-const isDefaultHome =
-  path.resolve(home) === path.resolve(defaultUserHome) &&
-  !path.resolve(home).startsWith(path.resolve(os.tmpdir()));
-const rosterPath = isDefaultHome
-  ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "rules", "AGENTS.md")
-  : null;
-
 let currentCfg = loadServersConfig(home);
 const pool = new UpstreamPool(currentCfg.servers, {
   idleTimeoutMs: currentCfg.lifecycle?.idleTimeoutMs,
 });
 let syncPromise = null;
 
-function refreshConfig() {
-  currentCfg = loadServersConfig(home);
+function resolveWorkspaceDir(explicitWorkspace) {
+  if (typeof explicitWorkspace === "string" && explicitWorkspace.trim()) {
+    return explicitWorkspace.trim();
+  }
+  const session = readActiveSession(home);
+  return session?.workspacePaths?.[0] || "";
+}
+
+function refreshConfig(workspaceDir = "") {
+  currentCfg = loadServersConfig(home, { workspaceDir: resolveWorkspaceDir(workspaceDir) });
   pool.updateConfig(currentCfg.servers);
   return currentCfg;
 }
 
-async function ensureSynced(force = false) {
+async function ensureSynced(force = false, workspaceDir = "") {
   if (syncPromise) {
     await syncPromise.catch(() => {});
     if (!force) {
-      const cfgAfter = refreshConfig();
+      const cfgAfter = refreshConfig(workspaceDir);
       const catAfter = readCatalog(home);
       if (catAfter.syncedAt && cfgAfter.fingerprint === catAfter.fingerprint) {
         return catAfter;
@@ -125,7 +130,7 @@ async function ensureSynced(force = false) {
     }
   }
 
-  const cfg = refreshConfig();
+  const cfg = refreshConfig(workspaceDir);
   const catalog = readCatalog(home);
   const needsSync =
     force ||
@@ -140,7 +145,6 @@ async function ensureSynced(force = false) {
     force,
     config: cfg,
     concurrency: cfg.lifecycle?.syncConcurrency ?? 4,
-    rosterPath,
   }).finally(() => {
     syncPromise = null;
   });
@@ -151,7 +155,7 @@ async function ensureSynced(force = false) {
 async function handleToolCall(name, args = {}) {
   if (name === "codemode_search") {
     const resync = Boolean(args.resync);
-    await ensureSynced(resync);
+    await ensureSynced(resync, args.workspace);
     const detail = args.detail || "summary";
     const result = searchCatalog(home, {
       query: args.query || "",
@@ -165,7 +169,9 @@ async function handleToolCall(name, args = {}) {
   }
 
   if (name === "codemode_execute") {
-    await ensureSynced(false);
+    const resolvedWs = resolveWorkspaceDir(args.workspace);
+    await ensureSynced(false, resolvedWs);
+    const activeSpecs = { ...(currentCfg.servers || {}) };
     const result = await executeInSandbox({
       home,
       pool,
@@ -175,6 +181,7 @@ async function handleToolCall(name, args = {}) {
       maxCalls: args.maxCalls,
       redactSecrets: args.redactSecrets !== false,
       extraSecrets: currentCfg.secretsToRedact || [],
+      serverSpecs: activeSpecs,
     });
     return {
       content: [
@@ -183,6 +190,7 @@ async function handleToolCall(name, args = {}) {
           text: formatExecuteResult(result, {
             home,
             maxOutputChars: args.maxOutputChars,
+            workspaceDir: resolvedWs,
           }),
         },
       ],

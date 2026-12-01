@@ -448,45 +448,64 @@ export class UpstreamPool {
     }
   }
 
+  _clientKey(serverName, spec) {
+    if (spec?.scope === "project" && spec?.configHash) {
+      return `${serverName}@${spec.configHash.slice(0, 12)}`;
+    }
+    return serverName;
+  }
+
   updateConfig(serversConfig) {
     const nextSpecs = extractServerSpecs(serversConfig);
     const nextNames = new Set(Object.keys(nextSpecs));
-    for (const [name, client] of this.clients.entries()) {
-      if (!nextNames.has(name) || JSON.stringify(this.specs[name]) !== JSON.stringify(nextSpecs[name])) {
+    for (const [key, client] of this.clients.entries()) {
+      // Preserve project-scoped clients across workspace switches so concurrent
+      // windows keep their warm LSP/DB servers (idleTimeoutMs reaps idle ones).
+      if (key.includes("@")) continue;
+      if (!nextNames.has(key) || JSON.stringify(this.specs[key]) !== JSON.stringify(nextSpecs[key])) {
         client.close().catch(() => {});
-        this.clients.delete(name);
-        this.lastUsed.delete(name);
+        this.clients.delete(key);
+        this.lastUsed.delete(key);
       }
     }
     this.specs = nextSpecs;
   }
 
-  getClient(serverName) {
-    const spec = this.specs[serverName];
+  getClient(serverName, specOverride = null) {
+    const spec = specOverride || this.specs[serverName];
     if (!spec) {
       throw new Error(`Unknown upstream MCP server: '${serverName}'`);
     }
-    let client = this.clients.get(serverName);
+    const key = this._clientKey(serverName, spec);
+    let client = this.clients.get(key);
     if (!client) {
       if (spec.transport === "builtin" && spec.builtin === "native") {
         client = new NativeServerClient(spec);
       } else {
         client = spec.transport === "http" ? new HttpMCPClient(spec) : new StdioMCPClient(spec);
       }
-      this.clients.set(serverName, client);
+      this.clients.set(key, client);
     }
-    this.lastUsed.set(serverName, Date.now());
+    this.lastUsed.set(key, Date.now());
     return client;
   }
 
-  getServerInstructions(serverName) {
-    return this.clients.get(serverName)?.serverInstructions || "";
+  getServerInstructions(serverName, specOverride = null) {
+    const spec = specOverride || this.specs[serverName];
+    const key = this._clientKey(serverName, spec);
+    return this.clients.get(key)?.serverInstructions || this.clients.get(serverName)?.serverInstructions || "";
   }
 
-  async closeClient(serverName) {
-    const client = this.clients.get(serverName);
-    this.clients.delete(serverName);
-    this.lastUsed.delete(serverName);
+  async closeClient(serverName, specOverride = null) {
+    const spec = specOverride || this.specs[serverName];
+    const key = this._clientKey(serverName, spec);
+    const client = this.clients.get(key) || this.clients.get(serverName);
+    this.clients.delete(key);
+    this.lastUsed.delete(key);
+    if (key !== serverName) {
+      this.clients.delete(serverName);
+      this.lastUsed.delete(serverName);
+    }
     if (client) {
       await client.close().catch(() => {});
     }
@@ -496,32 +515,41 @@ export class UpstreamPool {
     if (!(this.idleTimeoutMs > 0)) return;
     const now = Date.now();
     const toClose = [];
-    for (const [name, client] of this.clients.entries()) {
+    for (const [key, client] of this.clients.entries()) {
       if (!(client instanceof StdioMCPClient)) continue;
       if (client.pending.size > 0) continue;
-      const last = this.lastUsed.get(name) || 0;
+      const last = this.lastUsed.get(key) || 0;
       if (now - last > this.idleTimeoutMs) {
-        toClose.push(name);
+        toClose.push(key);
       }
     }
-    for (const name of toClose) {
-      await this.closeClient(name);
+    for (const key of toClose) {
+      const client = this.clients.get(key);
+      this.clients.delete(key);
+      this.lastUsed.delete(key);
+      if (client) {
+        await client.close().catch(() => {});
+      }
     }
   }
 
-  async listTools(serverName) {
-    const client = this.getClient(serverName);
+  async listTools(serverName, specOverride = null) {
+    const spec = specOverride || this.specs[serverName];
+    const key = this._clientKey(serverName, spec);
+    const client = this.getClient(serverName, spec);
     const tools = await client.listTools();
-    this.lastUsed.set(serverName, Date.now());
+    this.lastUsed.set(key, Date.now());
     return tools;
   }
 
-  async callTool(serverName, toolName, args) {
-    const client = this.getClient(serverName);
+  async callTool(serverName, toolName, args, specOverride = null) {
+    const spec = specOverride || this.specs[serverName];
+    const key = this._clientKey(serverName, spec);
+    const client = this.getClient(serverName, spec);
     try {
       return await client.callTool(toolName, args);
     } finally {
-      this.lastUsed.set(serverName, Date.now());
+      this.lastUsed.set(key, Date.now());
     }
   }
 

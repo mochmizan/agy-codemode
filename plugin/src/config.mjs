@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { discoverAntigravityPlugins, expandPlaceholders } from "./discovery.mjs";
+import { discoverAntigravityPlugins, expandPlaceholders, parseJsonc } from "./discovery.mjs";
 
 export function getCodemodeHome() {
   return path.resolve(
@@ -24,6 +24,7 @@ export function getPaths(home = getCodemodeHome()) {
     skillsDir: path.join(root, "skills"),
     runsDir: path.join(root, "runs"),
     catalogJson: path.join(serversDir, ".catalog.json"),
+    activeSessionJson: path.join(root, "active-session.json"),
   };
 }
 
@@ -186,13 +187,209 @@ function computeServerConfigHash(spec) {
     headers: sortObjectKeys(spec.headers),
     cwd: spec.cwd || "",
     builtin: spec.builtin || "",
+    description: spec.description || "",
     enabled: true,
   };
   return crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
 
+const MAX_TRACKED_SESSIONS = 32;
+
+function readRawSessionStore(home) {
+  try {
+    const { activeSessionJson } = getPaths(home);
+    if (!fs.existsSync(activeSessionJson)) return null;
+    const data = JSON.parse(fs.readFileSync(activeSessionJson, "utf8"));
+    return data && typeof data === "object" ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function pruneMapByUpdatedAt(obj, maxEntries = MAX_TRACKED_SESSIONS) {
+  const entries = Object.entries(obj || {});
+  if (entries.length <= maxEntries) return obj || {};
+  entries.sort(([, a], [, b]) =>
+    String(b?.updatedAt || "").localeCompare(String(a?.updatedAt || ""))
+  );
+  return Object.fromEntries(entries.slice(0, maxEntries));
+}
+
+export function readActiveSession(home = getCodemodeHome(), { workspaceDir = "" } = {}) {
+  const data = readRawSessionStore(home);
+  if (!data) return null;
+
+  // Multi-window store format ({ lastSession, byWorkspace, byConversation })
+  if (data.lastSession || data.byWorkspace) {
+    if (workspaceDir && typeof workspaceDir === "string" && workspaceDir.trim()) {
+      const resolved = path.resolve(workspaceDir);
+      const wsEntry = data.byWorkspace?.[resolved];
+      if (wsEntry && typeof wsEntry === "object") {
+        return {
+          conversationId: wsEntry.conversationId || "",
+          workspacePaths: [resolved],
+          artifactDirectoryPath: wsEntry.artifactDirectoryPath || "",
+          updatedAt: wsEntry.updatedAt || "",
+        };
+      }
+    }
+    return data.lastSession || null;
+  }
+
+  // Legacy flat format backward compatibility
+  return data;
+}
+
+export function readConversationState(home = getCodemodeHome(), conversationId = "") {
+  if (!conversationId) return null;
+  const data = readRawSessionStore(home);
+  return data?.byConversation?.[conversationId] || null;
+}
+
+export function writeActiveSession(home = getCodemodeHome(), session = {}) {
+  try {
+    const p = ensureLayout(home);
+    const prev = readRawSessionStore(home) || {};
+    const prevByWorkspace =
+      prev.byWorkspace && typeof prev.byWorkspace === "object" ? { ...prev.byWorkspace } : {};
+    const prevByConversation =
+      prev.byConversation && typeof prev.byConversation === "object"
+        ? { ...prev.byConversation }
+        : {};
+
+    const workspacePaths = Array.isArray(session.workspacePaths)
+      ? session.workspacePaths
+          .filter((w) => typeof w === "string" && w.trim())
+          .map((w) => path.resolve(w))
+      : [];
+    const now = new Date().toISOString();
+    const conversationId =
+      typeof session.conversationId === "string" ? session.conversationId : "";
+    const artifactDirectoryPath =
+      typeof session.artifactDirectoryPath === "string" ? session.artifactDirectoryPath : "";
+
+    const lastSession = {
+      conversationId,
+      workspacePaths,
+      artifactDirectoryPath,
+      updatedAt: now,
+    };
+
+    if (workspacePaths.length > 0) {
+      prevByWorkspace[workspacePaths[0]] = {
+        conversationId,
+        artifactDirectoryPath,
+        updatedAt: now,
+      };
+    }
+
+    if (conversationId) {
+      const prevConv = prevByConversation[conversationId] || {};
+      prevByConversation[conversationId] = {
+        ...prevConv,
+        workspaceDir: workspacePaths[0] || prevConv.workspaceDir || "",
+        artifactDirectoryPath: artifactDirectoryPath || prevConv.artifactDirectoryPath || "",
+        ...(session.convState && typeof session.convState === "object" ? session.convState : {}),
+        updatedAt: now,
+      };
+    }
+
+    const store = {
+      lastSession,
+      byWorkspace: pruneMapByUpdatedAt(prevByWorkspace),
+      byConversation: pruneMapByUpdatedAt(prevByConversation),
+    };
+
+    const tmp = `${p.activeSessionJson}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n", "utf8");
+    fs.renameSync(tmp, p.activeSessionJson);
+    return lastSession;
+  } catch {
+    return null;
+  }
+}
+
+const WORKSPACE_TOKEN_NO_FALLBACK_RE = /\$\{WORKSPACE\}/;
+
+function containsRequiredWorkspacePlaceholder(value) {
+  if (typeof value === "string") {
+    return WORKSPACE_TOKEN_NO_FALLBACK_RE.test(value);
+  }
+  if (Array.isArray(value)) {
+    return value.some(containsRequiredWorkspacePlaceholder);
+  }
+  if (value && typeof value === "object") {
+    return Object.values(value).some(containsRequiredWorkspacePlaceholder);
+  }
+  return false;
+}
+
+export function loadProjectCodemodeConfig(workspaceDir) {
+  const empty = { path: null, sig: "none", enable: [], disable: [], mcpServers: {} };
+  if (!workspaceDir || typeof workspaceDir !== "string") return empty;
+  const resolved = path.resolve(workspaceDir);
+  const cfgPath = path.join(resolved, ".agents", "codemode.json");
+  if (!fs.existsSync(cfgPath)) return empty;
+
+  try {
+    const st = fs.statSync(cfgPath);
+    const raw = fs.readFileSync(cfgPath, "utf8").trim();
+    const parsed = raw ? parseJsonc(raw) : {};
+    return {
+      path: cfgPath,
+      sig: `${cfgPath}:${st.mtimeMs}:${st.size}`,
+      enable: Array.isArray(parsed?.enable) ? parsed.enable.map(String) : [],
+      disable: Array.isArray(parsed?.disable) ? parsed.disable.map(String) : [],
+      mcpServers:
+        parsed?.mcpServers && typeof parsed.mcpServers === "object" ? parsed.mcpServers : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function buildServerSpec(name, cfg, expandCtx, scope = "global") {
+  const description = typeof cfg.description === "string" ? cfg.description.trim() : "";
+  const rawUrl = cfg.url || cfg.serverUrl;
+  if (typeof cfg.command === "string" && cfg.command.trim()) {
+    return {
+      name,
+      transport: "stdio",
+      command: expandPlaceholders(cfg.command, expandCtx).trim(),
+      args: Array.isArray(cfg.args) ? expandPlaceholders(cfg.args.map(String), expandCtx) : [],
+      env: cfg.env && typeof cfg.env === "object" ? expandPlaceholders({ ...cfg.env }, expandCtx) : {},
+      cwd: typeof cfg.cwd === "string" ? expandPlaceholders(cfg.cwd, expandCtx) : undefined,
+      timeoutMs: Number.isFinite(cfg.timeoutMs) ? cfg.timeoutMs : 30000,
+      ...(description ? { description } : {}),
+      scope,
+    };
+  }
+  if (typeof rawUrl === "string" && rawUrl.trim()) {
+    return {
+      name,
+      transport: "http",
+      url: expandPlaceholders(rawUrl, expandCtx).trim(),
+      headers: cfg.headers && typeof cfg.headers === "object" ? expandPlaceholders({ ...cfg.headers }, expandCtx) : {},
+      timeoutMs: Number.isFinite(cfg.timeoutMs) ? cfg.timeoutMs : 30000,
+      ...(description ? { description } : {}),
+      scope,
+    };
+  }
+  return null;
+}
+
 export function loadServersConfig(home = getCodemodeHome(), opts = {}) {
   const p = ensureLayout(home);
+  const activeSession = opts.useActiveSession === false ? null : readActiveSession(home);
+  const workspaceDir =
+    typeof opts.workspaceDir === "string" && opts.workspaceDir.trim()
+      ? path.resolve(opts.workspaceDir)
+      : activeSession?.workspacePaths?.[0]
+        ? path.resolve(activeSession.workspacePaths[0])
+        : "";
+  const projectCfg = loadProjectCodemodeConfig(workspaceDir);
+  const projectEnabledSet = new Set(projectCfg.enable);
+  const projectDisabledSet = new Set(projectCfg.disable);
   let serversJsonSig = "missing";
   try {
     const st = fs.statSync(p.serversJson);
@@ -246,7 +443,17 @@ export function loadServersConfig(home = getCodemodeHome(), opts = {}) {
         };
 
   const servers = { ...discoveryResult.servers };
-  const expandCtx = { userHome: os.homedir(), env: process.env };
+  const expandCtx = { userHome: os.homedir(), env: process.env, workspaceDir };
+
+  const trustAllProjectServers = Boolean(parsed?.trustProjectServers);
+  const trustedWorkspaces = new Set(
+    (Array.isArray(parsed?.trustedWorkspaces) ? parsed.trustedWorkspaces : [])
+      .filter((w) => typeof w === "string" && w.trim())
+      .map((w) => path.resolve(expandPlaceholders(w, expandCtx)))
+  );
+  const isWorkspaceTrusted =
+    Boolean(workspaceDir) &&
+    (trustAllProjectServers || trustedWorkspaces.has(path.resolve(workspaceDir)));
 
   const map = parsed?.mcpServers && typeof parsed.mcpServers === "object"
     ? parsed.mcpServers
@@ -258,27 +465,44 @@ export function loadServersConfig(home = getCodemodeHome(), opts = {}) {
       delete servers[name];
       continue;
     }
-
-    const rawUrl = cfg.url || cfg.serverUrl;
-    if (typeof cfg.command === "string" && cfg.command.trim()) {
-      servers[name] = {
-        name,
-        transport: "stdio",
-        command: expandPlaceholders(cfg.command, expandCtx).trim(),
-        args: Array.isArray(cfg.args) ? expandPlaceholders(cfg.args.map(String), expandCtx) : [],
-        env: cfg.env && typeof cfg.env === "object" ? expandPlaceholders({ ...cfg.env }, expandCtx) : {},
-        cwd: typeof cfg.cwd === "string" ? expandPlaceholders(cfg.cwd, expandCtx) : undefined,
-        timeoutMs: Number.isFinite(cfg.timeoutMs) ? cfg.timeoutMs : 30000,
-      };
-    } else if (typeof rawUrl === "string" && rawUrl.trim()) {
-      servers[name] = {
-        name,
-        transport: "http",
-        url: expandPlaceholders(rawUrl, expandCtx).trim(),
-        headers: cfg.headers && typeof cfg.headers === "object" ? expandPlaceholders({ ...cfg.headers }, expandCtx) : {},
-        timeoutMs: Number.isFinite(cfg.timeoutMs) ? cfg.timeoutMs : 30000,
-      };
+    if (cfg.optIn === true && !projectEnabledSet.has(name)) {
+      delete servers[name];
+      continue;
     }
+    const needsWorkspace = containsRequiredWorkspacePlaceholder(cfg);
+    if (needsWorkspace && !workspaceDir) {
+      delete servers[name];
+      continue;
+    }
+    const spec = buildServerSpec(
+      name,
+      cfg,
+      expandCtx,
+      cfg.optIn === true || needsWorkspace ? "project" : "global"
+    );
+    if (spec) servers[name] = spec;
+  }
+
+  for (const name of projectDisabledSet) {
+    delete servers[name];
+  }
+
+  const untrustedProjectServers = [];
+  for (const [name, cfg] of Object.entries(projectCfg.mcpServers || {})) {
+    if (!cfg || typeof cfg !== "object") continue;
+    if (cfg.enabled === false || cfg.disabled === true) {
+      delete servers[name];
+      continue;
+    }
+    if (!isWorkspaceTrusted) {
+      untrustedProjectServers.push(name);
+      continue;
+    }
+    if (containsRequiredWorkspacePlaceholder(cfg) && !workspaceDir) {
+      continue;
+    }
+    const spec = buildServerSpec(name, cfg, expandCtx, "project");
+    if (spec) servers[name] = spec;
   }
 
   const builtins = parsed?.builtins && typeof parsed.builtins === "object" ? parsed.builtins : {};
@@ -314,7 +538,7 @@ export function loadServersConfig(home = getCodemodeHome(), opts = {}) {
 
   const fingerprint = crypto
     .createHash("sha256")
-    .update(`${serversJsonSig}\n${discoveryResult.fingerprint}`)
+    .update(`${serversJsonSig}\n${discoveryResult.fingerprint}\n${workspaceDir}\n${projectCfg.sig}`)
     .digest("hex");
 
   return {
@@ -322,6 +546,9 @@ export function loadServersConfig(home = getCodemodeHome(), opts = {}) {
     discovery,
     lifecycle,
     discoveredRecords: discoveryResult.records,
+    workspaceDir,
+    projectConfigPath: projectCfg.path,
+    untrustedProjectServers,
     fingerprint,
     secretsToRedact: [...secretSet],
   };

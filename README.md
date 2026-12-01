@@ -103,8 +103,9 @@ node plugin/bin/agy-codemode.mjs doctor
 node plugin/bin/agy-codemode.mjs discover
 node plugin/bin/agy-codemode.mjs discover --json
 
-# Sync discovered + configured MCP servers into typed .ts stubs & AGENTS.md roster
+# Sync discovered + configured MCP servers into typed .ts stubs
 node plugin/bin/agy-codemode.mjs sync
+node plugin/bin/agy-codemode.mjs sync --workspace /path/to/repo
 
 # Keep a disabled plugin's skills active via official ~/.gemini/config/skills.json
 node plugin/bin/agy-codemode.mjs keep-skills <plugin-name>
@@ -118,8 +119,8 @@ node plugin/bin/agy-codemode.mjs list
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `codemode_search` | Progressive BM25 search over synced MCP servers & tools | `query?`, `server?`, `detail?` (`"names" \| "summary" \| "full"`), `limit?`, `resync?` |
-| `codemode_execute` | Execute TypeScript/ESM in the isolated sandbox | `code?`, `skill?`, `timeoutMs?`, `maxOutputChars?` |
+| `codemode_search` | Progressive BM25 search over synced MCP servers & tools | `query?`, `server?`, `detail?` (`"names" \| "summary" \| "full"`), `limit?`, `resync?`, `workspace?` |
+| `codemode_execute` | Execute TypeScript/ESM in the isolated sandbox | `code?`, `skill?`, `timeoutMs?`, `maxOutputChars?`, `workspace?` |
 
 ### Example `codemode_execute` Script
 
@@ -155,8 +156,18 @@ User configuration lives at `~/.gemini/codemode/servers.json` (auto-created with
   "sandbox": {
     "redactSecrets": true
   },
+  "trustedWorkspaces": [
+    "${userHome}/projects/my-app"
+  ],
   "mcpServers": {
+    "serena": {
+      "optIn": true,
+      "description": "LSP semantic symbol navigation, cross-file references & diagnostics",
+      "command": "serena",
+      "args": ["start-mcp-server", "--context", "antigravity", "--agent-interface", "tools", "--project", "${WORKSPACE}"]
+    },
     "custom-api": {
+      "description": "Internal REST/MCP service",
       "url": "https://mcp.example.com/mcp",
       "headers": {
         "Authorization": "Bearer ${env:CUSTOM_API_TOKEN}"
@@ -165,6 +176,29 @@ User configuration lives at `~/.gemini/codemode/servers.json` (auto-created with
   }
 }
 ```
+
+### Per-Project Scoping (`.agents/codemode.json`)
+
+Add `<workspace>/.agents/codemode.json` to customize active MCPs per repository with **zero native schema bloat** (Antigravity ignores this file; only `agy-codemode` reads it):
+
+```json
+{
+  "enable": ["serena"],
+  "disable": ["custom-api"],
+  "mcpServers": {
+    "project-db": {
+      "description": "Read-only analytics DB",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "${env:DB_URL}"]
+    }
+  }
+}
+```
+
+- `enable` / `disable` always work (safe — only toggles servers defined in your global `servers.json`).
+- Repo-defined `mcpServers` only execute if the workspace is listed in `trustedWorkspaces` (or `"trustProjectServers": true`) in `~/.gemini/codemode/servers.json`.
+- A `SessionStart` + `PreInvocation` hook injects a compact 1-line-per-server roster for the active workspace (0 tokens on normal turns; auto re-injects after `/compact`).
+- Truncated `codemode_execute` output spills into `<artifactDirectoryPath>/scratch/codemode-runs/` inside the active conversation directory so deleting a conversation deletes its spill logs automatically.
 
 - `discovery.mode`: `"all"` (default — discovers both enabled and disabled plugins), `"disabled-plugins"`, or `"off"`.
 - Persist intermediate datasets in `./workspace/` (`~/.gemini/codemode/workspace/`) and reusable scripts in `~/.gemini/codemode/skills/<name>.ts` (runnable via `codemode_execute(skill="<name>")`).

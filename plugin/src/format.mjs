@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { getPaths } from "./config.mjs";
+import { getPaths, readActiveSession } from "./config.mjs";
 
 // Antigravity's host MCP output spill cutoff is 10,240 UTF-8 bytes (10 KiB),
 // including ~120 bytes of host timestamps. Keeping inline responses <= 9,500
@@ -56,18 +56,38 @@ export function formatCallSummary(mcpCalls) {
 }
 
 /**
- * Writes full output to ~/.gemini/codemode/runs/<ts>-<id>.log and prunes old logs.
+ * Resolves the spill log directory: prefers the active conversation's
+ * artifact directory (`<artifactDirectoryPath>/scratch/codemode-runs`) so
+ * spill logs are automatically deleted when the conversation is deleted,
+ * falling back to `<home>/runs`.
  */
-export function spillOutputToFile(home, content) {
+export function resolveSpillDir(home, spillDir = null, { workspaceDir = "" } = {}) {
+  if (spillDir) return spillDir;
   if (!home) return null;
   try {
-    const { runsDir } = getPaths(home);
-    fs.mkdirSync(runsDir, { recursive: true });
+    const session = readActiveSession(home, { workspaceDir });
+    const artifactDir = session?.artifactDirectoryPath;
+    if (artifactDir && fs.existsSync(artifactDir)) {
+      return path.join(artifactDir, "scratch", "codemode-runs");
+    }
+  } catch {}
+  return getPaths(home).runsDir;
+}
+
+/**
+ * Writes full output to the conversation's scratch/codemode-runs dir (or
+ * ~/.gemini/codemode/runs fallback) and prunes old logs.
+ */
+export function spillOutputToFile(home, content, { spillDir = null, workspaceDir = "" } = {}) {
+  const targetDir = resolveSpillDir(home, spillDir, { workspaceDir });
+  if (!targetDir) return null;
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const rand = crypto.randomBytes(3).toString("hex");
-    const filePath = path.join(runsDir, `${stamp}-${rand}.log`);
+    const filePath = path.join(targetDir, `${stamp}-${rand}.log`);
     fs.writeFileSync(filePath, content, "utf8");
-    pruneSpillFiles(runsDir, MAX_SPILL_FILES);
+    pruneSpillFiles(targetDir, MAX_SPILL_FILES);
     return filePath;
   } catch {
     return null;
@@ -215,7 +235,7 @@ export function truncateHeadTail(text, maxBytes, spillPath = null) {
  *   --- stderr ---
  *   <raw stderr (only when non-empty)>
  */
-export function formatExecuteResult(result, { home, maxOutputChars } = {}) {
+export function formatExecuteResult(result, { home, maxOutputChars, spillDir = null, workspaceDir = "" } = {}) {
   const limitBytes = Number.isFinite(maxOutputChars)
     ? Math.max(MIN_OUTPUT_BYTES, Math.min(MAX_OUTPUT_BYTES, Math.floor(maxOutputChars)))
     : DEFAULT_MAX_OUTPUT_BYTES;
@@ -250,7 +270,7 @@ export function formatExecuteResult(result, { home, maxOutputChars } = {}) {
   const headerBytes = Buffer.byteLength(header, "utf8") + 1;
   const bodyByteBudget = Math.max(200, limitBytes - headerBytes);
   if (Buffer.byteLength(body, "utf8") > bodyByteBudget) {
-    const spillPath = spillOutputToFile(home, body);
+    const spillPath = spillOutputToFile(home, body, { spillDir, workspaceDir });
     const { text: truncatedBody } = truncateHeadTail(body, bodyByteBudget, spillPath);
     return `${header}\n${truncatedBody}`;
   }

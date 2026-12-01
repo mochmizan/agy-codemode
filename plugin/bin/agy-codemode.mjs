@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { ensureLayout, getCodemodeHome, loadServersConfig } from "../src/config.mjs";
 import { readCatalog, syncCatalog } from "../src/codegen.mjs";
 import { keepPluginSkills } from "../src/discovery.mjs";
@@ -11,15 +9,12 @@ import { UpstreamPool } from "../src/upstream-pool.mjs";
 const cmd = process.argv[2] || "help";
 const home = getCodemodeHome();
 
-function getRosterPath(codemodeHome) {
-  const defaultUserHome = path.join(os.homedir(), ".gemini", "codemode");
-  const resolved = path.resolve(codemodeHome);
-  const isDefault =
-    resolved === path.resolve(defaultUserHome) &&
-    !resolved.startsWith(path.resolve(os.tmpdir()));
-  return isDefault
-    ? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "rules", "AGENTS.md")
-    : null;
+function parseFlagValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  return "";
 }
 
 function getDiscoverTip(rec, status) {
@@ -83,7 +78,8 @@ function formatDiscoverTable(records, serverMeta) {
 async function main() {
   if (cmd === "sync") {
     ensureLayout(home);
-    const cfg = loadServersConfig(home);
+    const workspaceDir = parseFlagValue("--workspace");
+    const cfg = loadServersConfig(home, workspaceDir ? { workspaceDir } : {});
     const pool = new UpstreamPool(cfg.servers, {
       idleTimeoutMs: cfg.lifecycle?.idleTimeoutMs,
     });
@@ -92,7 +88,6 @@ async function main() {
         force: true,
         config: cfg,
         concurrency: cfg.lifecycle?.syncConcurrency ?? 4,
-        rosterPath: getRosterPath(home),
       });
       console.log(JSON.stringify(meta, null, 2));
       if (meta.errors.length > 0) process.exitCode = 1;

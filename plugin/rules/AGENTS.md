@@ -11,8 +11,5 @@
 - `manageTask({ Action: "list"|"status"|"send_input"|"kill", TaskId?, Input? })`
 - `writeFile({ Path, Content, Overwrite?, Append? })` / `editFile({ Path, Target, Replacement })` *(bulk/generated/scratch only; prefer native for user-facing edits)*
 
-**Upstream MCP discovery:** Use `codemode_search({ query?, server?, detail?, resync? })` for discovered Antigravity plugins and custom MCPs in `~/.gemini/codemode/servers.json` (imported via `./servers/<server>/<tool>.ts`).
-
-<!-- CODEMODE_ROSTER:START -->
-_Run `agy-codemode sync` to populate discovered MCP servers._
-<!-- CODEMODE_ROSTER:END -->
+**Upstream MCP discovery:** Use `codemode_search({ query?, server?, detail?, resync?, workspace? })` for discovered Antigravity plugins, global MCPs in `~/.gemini/codemode/servers.json`, and per-project overrides in `<workspace>/.agents/codemode.json` (imported via `./servers/<server>/<tool>.ts`).
+- **Per-project scoping (`<workspace>/.agents/codemode.json`):** `{ "enable": ["..."], "disable": ["..."], "mcpServers": { ... } }` (mark global servers `"optIn": true` and/or use `${WORKSPACE}` in `~/.gemini/codemode/servers.json`; repo-defined `mcpServers` require adding the workspace to `trustedWorkspaces`).
