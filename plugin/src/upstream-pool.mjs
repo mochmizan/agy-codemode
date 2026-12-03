@@ -1,5 +1,35 @@
 import { spawn } from "node:child_process";
+import dns from "node:dns";
+import net from "node:net";
 import { NativeServerClient } from "./native-server.mjs";
+
+// Node 22 defaults Happy Eyeballs to 250ms per address family and can hit unreachable
+// NAT64 IPv6 routes before IPv4 completes on WSL2/dual-stack networks ("fetch failed").
+try {
+  if (!process.env.NODE_OPTIONS?.includes("--dns-result-order")) {
+    dns.setDefaultResultOrder?.("ipv4first");
+  }
+  if (!process.env.NODE_OPTIONS?.includes("--network-family-autoselection")) {
+    net.setDefaultAutoSelectFamilyAttemptTimeout?.(5000);
+  }
+} catch {}
+
+function formatFetchError(serverName, url, err) {
+  const cause = err?.cause;
+  const subErrors = Array.isArray(cause?.errors) ? cause.errors : cause ? [cause] : [];
+  const details = subErrors
+    .map((e) => {
+      const target = e?.address ? `${e.address}${e.port ? `:${e.port}` : ""}` : "";
+      const code = e?.code || e?.name || "";
+      const msg = e?.message || "";
+      return [code, target, msg].filter(Boolean).join(" ");
+    })
+    .filter(Boolean);
+  const suffix = details.length ? ` (${details.join("; ")})` : "";
+  return new Error(`HTTP MCP '${serverName}' network error for ${url}: ${err?.message || String(err)}${suffix}`, {
+    cause: err,
+  });
+}
 
 const PROTOCOL_VERSION = "2025-03-26";
 const CLIENT_INFO = { name: "agy-codemode", version: "0.1.0" };
@@ -290,6 +320,8 @@ class HttpMCPClient {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
+    } catch (err) {
+      throw formatFetchError(this.spec.name, this.spec.url, err);
     } finally {
       clearTimeout(timer);
     }

@@ -1493,3 +1493,40 @@ console.log("VERIFIED:" + verified.filter(Boolean).length);
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("17. HTTP MCP network defaults (ipv4first + Happy Eyeballs timeout) and cause surfacing", async () => {
+  const dns = await import("node:dns");
+  const net = await import("node:net");
+
+  if (!process.env.NODE_OPTIONS?.includes("--dns-result-order") && dns.getDefaultResultOrder) {
+    assert.equal(dns.getDefaultResultOrder(), "ipv4first");
+  }
+  if (
+    !process.env.NODE_OPTIONS?.includes("--network-family-autoselection") &&
+    net.getDefaultAutoSelectFamilyAttemptTimeout
+  ) {
+    assert.ok(net.getDefaultAutoSelectFamilyAttemptTimeout() >= 5000);
+  }
+
+  // Bind and close an ephemeral localhost port to force deterministic ECONNREFUSED
+  const srv = net.createServer();
+  await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  const { port } = srv.address();
+  await new Promise((resolve) => srv.close(resolve));
+
+  const pool = new UpstreamPool({
+    closedHttp: {
+      name: "closedHttp",
+      transport: "http",
+      url: `http://127.0.0.1:${port}/mcp`,
+      headers: {},
+      timeoutMs: 3000,
+    },
+  });
+
+  await assert.rejects(
+    () => pool.listTools("closedHttp"),
+    /network error for http:\/\/127\.0\.0\.1:\d+\/mcp:.*ECONNREFUSED/i
+  );
+  await pool.closeAll();
+});
