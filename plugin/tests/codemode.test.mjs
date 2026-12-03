@@ -1299,3 +1299,197 @@ test("15. PreInvocation post-/compact re-injection & multi-window workspace/pool
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("16. Reliability stress: mid-flight Promise.all IPC crash, timeout teardown, and huge stdout never kill live MCP server", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cm-stress-"));
+  const home = path.join(root, "home");
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  ensureLayout(home);
+
+  // Create 20 files for concurrent IPC burst
+  const files = [];
+  for (let i = 0; i < 20; i++) {
+    const p = path.join(workDir, `f${i}.txt`);
+    fs.writeFileSync(p, `line1-${i}\nVERSION=v0\n`, "utf8");
+    files.push(p);
+  }
+
+  const proc = spawn(process.execPath, [MCP_SERVER], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      AGY_CODEMODE_HOME: home,
+      AGY_CODEMODE_NO_DISCOVERY: "1",
+    },
+    windowsHide: true,
+  });
+
+  let stderrBuf = "";
+  proc.stderr.on("data", (d) => {
+    stderrBuf += d.toString();
+  });
+
+  const pending = new Map();
+  let outBuf = "";
+  proc.stdout.on("data", (chunk) => {
+    outBuf += chunk.toString();
+    let idx;
+    while ((idx = outBuf.indexOf("\n")) !== -1) {
+      const line = outBuf.slice(0, idx).trim();
+      outBuf = outBuf.slice(idx + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id != null && pending.has(msg.id)) {
+        const { resolve } = pending.get(msg.id);
+        pending.delete(msg.id);
+        resolve(msg);
+      }
+    }
+  });
+
+  let exitedEarly = false;
+  proc.on("exit", () => {
+    exitedEarly = true;
+    for (const { reject } of pending.values()) {
+      reject(new Error(`MCP server exited unexpectedly. stderr:\n${stderrBuf}`));
+    }
+    pending.clear();
+  });
+
+  let nextId = 1;
+  const rpc = (method, params) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  try {
+    const init = await rpc("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "stress-test", version: "1" },
+    });
+    assert.ok(init.result?.serverInfo?.name === "agy-codemode");
+
+    // 1. Exact regression: 20 concurrent readFile calls in Promise.all where first completion throws TypeError
+    const crashCall = await rpc("tools/call", {
+      name: "codemode_execute",
+      arguments: {
+        code: `
+const files = ${JSON.stringify(files)};
+await Promise.all(files.map(async (p) => {
+  const obj = await readFile({ Path: p });
+  return obj.includes("VERSION"); // intentional TypeError mid-flight while 19 IPC calls are active
+}));
+`,
+      },
+    });
+    const crashText = crashCall.result?.content?.[0]?.text || "";
+    assert.match(crashText, /\[err exit=1/);
+    assert.equal(exitedEarly, false, "MCP server must survive abrupt sandbox IPC death");
+
+    // 2. Follow-up 10-file patterned edit + inline verify on the SAME live MCP server
+    const batchCall = await rpc("tools/call", {
+      name: "codemode_execute",
+      arguments: {
+        code: `
+const files = ${JSON.stringify(files.slice(0, 10))};
+for (const p of files) {
+  await editFile({ Path: p, Target: "VERSION=v0", Replacement: "VERSION=v1" });
+}
+const verified = await Promise.all(files.map(async (p) => {
+  const r = await readFile({ Path: p });
+  return r.content.includes("VERSION=v1");
+}));
+console.log("VERIFIED:" + verified.filter(Boolean).length);
+`,
+      },
+    });
+    const batchText = batchCall.result?.content?.[0]?.text || "";
+    assert.match(batchText, /\[ok exit=0/);
+    assert.match(batchText, /VERIFIED:10/);
+
+    // 3. Timeout teardown on infinite loop
+    const timeoutCall = await rpc("tools/call", {
+      name: "codemode_execute",
+      arguments: {
+        code: "while (true) {}",
+        timeoutMs: 1000,
+      },
+    });
+    const timeoutText = timeoutCall.result?.content?.[0]?.text || "";
+    assert.match(timeoutText, /\[timeout\b/i);
+    assert.equal(exitedEarly, false, "MCP server must survive sandbox timeout");
+
+    // 4. Huge stdout (>300 KB) triggers truncation + spill without crashing live server
+    const hugeCall = await rpc("tools/call", {
+      name: "codemode_execute",
+      arguments: {
+        code: 'console.log("X".repeat(300 * 1024));',
+        maxOutputChars: 1200,
+      },
+    });
+    const hugeText = hugeCall.result?.content?.[0]?.text || "";
+    assert.match(hugeText, /\[ok exit=0/);
+    assert.match(hugeText, /truncated/);
+
+    // 5. Partial/fragmented JSON-RPC chunks over stdin (5-byte slices)
+    const fragId = nextId++;
+    const fragPromise = new Promise((resolve, reject) => pending.set(fragId, { resolve, reject }));
+    const fragRaw =
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: fragId,
+        method: "tools/call",
+        params: { name: "codemode_execute", arguments: { code: 'console.log("FRAG_OK");' } },
+      }) + "\n";
+    for (let i = 0; i < fragRaw.length; i += 5) {
+      proc.stdin.write(fragRaw.slice(i, i + 5));
+    }
+    const fragRes = await fragPromise;
+    assert.match(fragRes.result?.content?.[0]?.text || "", /FRAG_OK/);
+
+    // 6. Upstream MCP instant-crash (EPIPE) rejects cleanly without crashing host process
+    const dyingPool = new UpstreamPool({
+      dying: {
+        name: "dying",
+        transport: "stdio",
+        command: process.execPath,
+        args: ["-e", "process.exit(1)"],
+        env: {},
+        timeoutMs: 3000,
+      },
+    });
+    await assert.rejects(() => dyingPool.listTools("dying"), /exited|closed|EPIPE|not connected/i);
+    await dyingPool.closeAll();
+
+    // 7. Final health ping + clean EOF shutdown (no zombie process)
+    const ping = await rpc("tools/call", {
+      name: "codemode_execute",
+      arguments: { code: 'console.log("ALIVE");' },
+    });
+    assert.match(ping.result?.content?.[0]?.text || "", /ALIVE/);
+    assert.equal(exitedEarly, false);
+
+    const exitCode = await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("MCP server hung on stdin EOF (zombie)")), 2000);
+      proc.once("exit", (code) => {
+        clearTimeout(t);
+        resolve(code);
+      });
+      proc.stdin.end();
+    });
+    assert.equal(exitCode, 0, "MCP server must exit 0 promptly on stdin EOF");
+  } finally {
+    try {
+      proc.stdin.end();
+    } catch {}
+    await new Promise((r) => setTimeout(r, 100));
+    try {
+      proc.kill();
+    } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

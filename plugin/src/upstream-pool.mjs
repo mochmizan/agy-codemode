@@ -77,6 +77,7 @@ class StdioMCPClient {
         });
 
         this.stderrChunks = [];
+        this.proc.stdin.on("error", () => {});
         this.proc.stderr.on("data", (chunk) => {
           if (this.stderrChunks.length < 32) {
             this.stderrChunks.push(chunk.toString("utf8"));
@@ -189,7 +190,9 @@ class StdioMCPClient {
   notify(method, params) {
     if (!this.proc || !this.proc.stdin.writable) return;
     const msg = { jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) };
-    this.proc.stdin.write(JSON.stringify(msg) + "\n");
+    try {
+      this.proc.stdin.write(JSON.stringify(msg) + "\n", () => {});
+    } catch {}
   }
 
   request(method, params, timeoutMs = this.spec.timeoutMs) {

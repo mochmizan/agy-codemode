@@ -8,6 +8,7 @@ import { pathToFileURL } from "node:url";
 import { ensureLayout, getCodemodeHome } from "./config.mjs";
 
 const MAX_OUTPUT_BYTES = 256 * 1024;
+const MAX_IPC_LINE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_CALLS = 50;
@@ -120,11 +121,19 @@ function resolveSkillCode(skillsDir, skillName) {
 
 function startIpcServer(sockPath, token, pool, maxCalls, callLog, serverSpecs = null) {
   return new Promise((resolve, reject) => {
+    const connections = new Set();
     const server = net.createServer((conn) => {
+      connections.add(conn);
+      conn.on("close", () => connections.delete(conn));
+      conn.on("error", () => {});
       conn.setEncoding("utf8");
       let buf = "";
       conn.on("data", (chunk) => {
         buf += chunk;
+        if (buf.length > MAX_IPC_LINE_BYTES) {
+          conn.destroy();
+          return;
+        }
         let idx;
         while ((idx = buf.indexOf("\n")) !== -1) {
           const line = buf.slice(0, idx).trim();
@@ -134,6 +143,28 @@ function startIpcServer(sockPath, token, pool, maxCalls, callLog, serverSpecs = 
         }
       });
     });
+
+    server.closeForce = () => {
+      for (const conn of connections) {
+        try {
+          conn.destroy();
+        } catch {}
+      }
+      connections.clear();
+      return new Promise((done) => {
+        const timer = setTimeout(done, 500);
+        timer.unref?.();
+        try {
+          server.close(() => {
+            clearTimeout(timer);
+            done();
+          });
+        } catch {
+          clearTimeout(timer);
+          done();
+        }
+      });
+    };
 
     async function handleLine(line, conn) {
       let req;
@@ -145,7 +176,9 @@ function startIpcServer(sockPath, token, pool, maxCalls, callLog, serverSpecs = 
       const id = req?.id;
       const reply = (payload) => {
         if (!conn.destroyed && conn.writable) {
-          conn.write(JSON.stringify({ id, ...payload }) + "\n");
+          try {
+            conn.write(JSON.stringify({ id, ...payload }) + "\n", () => {});
+          } catch {}
         }
       };
 
@@ -443,7 +476,7 @@ export async function executeInSandbox({
     };
   } finally {
     if (ipcServer) {
-      await new Promise((r) => ipcServer.close(() => r()));
+      await (ipcServer.closeForce ? ipcServer.closeForce() : new Promise((r) => ipcServer.close(() => r())));
     }
     for (const linkName of ["servers", "runtime", "skills", "workspace"]) {
       try {

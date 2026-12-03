@@ -318,11 +318,32 @@ process.stdin.on("data", (chunk) => {
   }
 });
 
+let shuttingDown = false;
 async function shutdown() {
-  await pool.closeAll();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const forceExit = setTimeout(() => process.exit(0), 2000);
+  forceExit.unref?.();
+  try {
+    await pool.closeAll();
+  } catch {}
   process.exit(0);
 }
 
+process.stdout.on("error", () => {});
+process.stdin.on("error", shutdown);
+process.on("uncaughtException", (err) => {
+  try {
+    process.stderr.write(`[agy-codemode] uncaughtException: ${err?.stack || err}\n`);
+  } catch {}
+});
+process.on("unhandledRejection", (reason) => {
+  try {
+    process.stderr.write(`[agy-codemode] unhandledRejection: ${reason?.stack || reason}\n`);
+  } catch {}
+});
+
 process.stdin.on("end", shutdown);
+process.stdin.on("close", shutdown);
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
