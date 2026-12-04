@@ -4,7 +4,7 @@ import path from "node:path";
 
 const MAX_READ_LINES = 800;
 const MAX_READ_BYTES = 46080;
-const MAX_TASK_LOG_BYTES = 64 * 1024;
+export const MAX_TASK_LOG_BYTES = 1024 * 1024; // 1 MiB per stream (512 KiB head + 512 KiB tail)
 
 export const NATIVE_TOOLS = [
   {
@@ -147,10 +147,70 @@ function assertAbsolutePath(filePath, fieldName = "Path") {
   return filePath;
 }
 
-function appendCapped(buf, chunk) {
-  const next = Buffer.concat([buf, chunk]);
-  if (next.length <= MAX_TASK_LOG_BYTES) return next;
-  return next.subarray(next.length - MAX_TASK_LOG_BYTES);
+function createLogBuffer(maxBytes = MAX_TASK_LOG_BYTES) {
+  const headLimit = Math.floor(maxBytes / 2);
+  const tailLimit = maxBytes - headLimit;
+  return {
+    headLimit,
+    tailLimit,
+    headChunks: [],
+    headBytes: 0,
+    tailChunks: [],
+    tailBytes: 0,
+    totalBytes: 0,
+    truncated: false,
+  };
+}
+
+function appendLog(log, chunk) {
+  if (!chunk || chunk.length === 0) return;
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+  log.totalBytes += buf.length;
+
+  let offset = 0;
+  if (log.headBytes < log.headLimit) {
+    const take = Math.min(log.headLimit - log.headBytes, buf.length);
+    log.headChunks.push(buf.subarray(0, take));
+    log.headBytes += take;
+    offset = take;
+  }
+
+  if (offset < buf.length) {
+    const rem = buf.subarray(offset);
+    if (rem.length >= log.tailLimit) {
+      log.truncated = log.truncated || log.tailBytes > 0 || rem.length > log.tailLimit;
+      log.tailChunks = [rem.subarray(rem.length - log.tailLimit)];
+      log.tailBytes = log.tailLimit;
+    } else {
+      log.tailChunks.push(rem);
+      log.tailBytes += rem.length;
+      if (log.tailBytes > log.tailLimit) {
+        log.truncated = true;
+        let excess = log.tailBytes - log.tailLimit;
+        while (excess > 0 && log.tailChunks.length > 0) {
+          const first = log.tailChunks[0];
+          if (first.length <= excess) {
+            log.tailChunks.shift();
+            excess -= first.length;
+          } else {
+            log.tailChunks[0] = first.subarray(excess);
+            excess = 0;
+          }
+        }
+        log.tailBytes = log.tailLimit;
+      }
+    }
+  }
+}
+
+function readLogText(log) {
+  const head = log.headChunks.length ? Buffer.concat(log.headChunks) : Buffer.alloc(0);
+  const tail = log.tailChunks.length ? Buffer.concat(log.tailChunks) : Buffer.alloc(0);
+  if (!log.truncated) {
+    return Buffer.concat([head, tail]).toString("utf8");
+  }
+  const omitted = Math.max(0, log.totalBytes - head.length - tail.length);
+  return `${head.toString("utf8")}\n...[omitted ${omitted} bytes]...\n${tail.toString("utf8")}`;
 }
 
 export class NativeServerClient {
@@ -336,23 +396,23 @@ export class NativeServerClient {
       signal: null,
       startedAt: new Date(startedAt).toISOString(),
       finishedAt: null,
-      stdout: Buffer.alloc(0),
-      stderr: Buffer.alloc(0),
+      stdout: createLogBuffer(),
+      stderr: createLogBuffer(),
       proc,
     };
     this.tasks.set(taskId, task);
 
     proc.stdout.on("data", (chunk) => {
-      task.stdout = appendCapped(task.stdout, chunk);
+      appendLog(task.stdout, chunk);
     });
     proc.stderr.on("data", (chunk) => {
-      task.stderr = appendCapped(task.stderr, chunk);
+      appendLog(task.stderr, chunk);
     });
 
     const donePromise = new Promise((resolve) => {
       proc.on("error", (err) => {
         task.status = "failed";
-        task.stderr = appendCapped(task.stderr, Buffer.from(`${err.message}\n`, "utf8"));
+        appendLog(task.stderr, Buffer.from(`${err.message}\n`, "utf8"));
         task.finishedAt = new Date().toISOString();
         resolve("done");
       });
@@ -370,6 +430,8 @@ export class NativeServerClient {
       new Promise((resolve) => setTimeout(() => resolve("running"), waitMs)),
     ]);
 
+    const truncated = task.stdout.truncated || task.stderr.truncated;
+
     if (outcome === "done") {
       return {
         status: task.status,
@@ -377,8 +439,9 @@ export class NativeServerClient {
         exitCode: task.exitCode,
         signal: task.signal,
         durationMs: Date.now() - startedAt,
-        stdout: task.stdout.toString("utf8"),
-        stderr: task.stderr.toString("utf8"),
+        stdout: readLogText(task.stdout),
+        stderr: readLogText(task.stderr),
+        truncated,
       };
     }
 
@@ -388,8 +451,9 @@ export class NativeServerClient {
       pid: task.pid,
       isDaemon,
       durationMs: Date.now() - startedAt,
-      stdout: task.stdout.toString("utf8"),
-      stderr: task.stderr.toString("utf8"),
+      stdout: readLogText(task.stdout),
+      stderr: readLogText(task.stderr),
+      truncated,
     };
   }
 
@@ -430,8 +494,9 @@ export class NativeServerClient {
         signal: task.signal,
         startedAt: task.startedAt,
         finishedAt: task.finishedAt,
-        stdout: task.stdout.toString("utf8"),
-        stderr: task.stderr.toString("utf8"),
+        stdout: readLogText(task.stdout),
+        stderr: readLogText(task.stderr),
+        truncated: task.stdout.truncated || task.stderr.truncated,
       };
     }
 

@@ -7,7 +7,7 @@
 
 **Globals in `codemode_execute` (top-level `await` + TS, no `import` needed):**
 - `readFile({ Path, StartLine?, EndLine?, ByteOffset? })` → `{ path, content, totalLines, startLine, endLine, truncated }`
-- `runCommand({ CommandLine, Cwd?, WaitMsBeforeAsync?, IsDaemon? })`
+- `runCommand({ CommandLine, Cwd?, WaitMsBeforeAsync?, IsDaemon? })` → `{ status, exitCode, stdout, stderr, truncated, taskId }`
 - `manageTask({ Action: "list"|"status"|"send_input"|"kill", TaskId?, Input? })`
 - `writeFile({ Path, Content, Overwrite?, Append? })` / `editFile({ Path, Target, Replacement })`
 

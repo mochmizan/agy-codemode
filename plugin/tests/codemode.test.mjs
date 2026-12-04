@@ -12,6 +12,7 @@ import { formatRosterText, searchCatalog, syncCatalog, synthesizeServerSummary, 
 import { discoverAntigravityPlugins, keepPluginSkills } from "../src/discovery.mjs";
 import { formatExecuteResult, formatSearchResult, spillOutputToFile, stripTerminalNoise } from "../src/format.mjs";
 import { executeInSandbox, probeBwrap, redactSecretsText } from "../src/sandbox.mjs";
+import { MAX_TASK_LOG_BYTES, NativeServerClient } from "../src/native-server.mjs";
 import { UpstreamPool } from "../src/upstream-pool.mjs";
 import { runSessionStart } from "../hooks/session-start.mjs";
 import { runPreInvocation } from "../hooks/pre-invocation.mjs";
@@ -1529,4 +1530,38 @@ test("17. HTTP MCP network defaults (ipv4first + Happy Eyeballs timeout) and cau
     /network error for http:\/\/127\.0\.0\.1:\d+\/mcp:.*ECONNREFUSED/i
   );
   await pool.closeAll();
+});
+
+test("18. Native runCommand preserves up to 1 MiB output and head+tail truncates larger streams with truncated flag", async () => {
+  assert.equal(MAX_TASK_LOG_BYTES, 1024 * 1024);
+  const native = new NativeServerClient();
+  try {
+    // 120 KiB (> old 64 KiB cap, < 1 MiB cap) must remain intact with truncated=false
+    const mid = await native.callTool("run_command", {
+      CommandLine: `${JSON.stringify(process.execPath)} -e "process.stdout.write('HEAD_MARK\\n' + 'x'.repeat(120 * 1024) + '\\nTAIL_MARK\\n')"`,
+      WaitMsBeforeAsync: 5000,
+    });
+    assert.equal(mid.exitCode, 0);
+    assert.equal(mid.truncated, false);
+    assert.ok(mid.stdout.startsWith("HEAD_MARK\n"));
+    assert.ok(mid.stdout.endsWith("\nTAIL_MARK\n"));
+
+    // 1.3 MiB (> 1 MiB cap) must set truncated=true and keep both 512 KiB head and 512 KiB tail
+    const big = await native.callTool("run_command", {
+      CommandLine: `${JSON.stringify(process.execPath)} -e "process.stdout.write('BIG_HEAD\\n' + 'a'.repeat(1300 * 1024) + '\\nBIG_TAIL\\n')"`,
+      WaitMsBeforeAsync: 5000,
+    });
+    assert.equal(big.exitCode, 0);
+    assert.equal(big.truncated, true);
+    assert.ok(big.stdout.startsWith("BIG_HEAD\n"));
+    assert.ok(big.stdout.endsWith("\nBIG_TAIL\n"));
+    assert.match(big.stdout, /\.\.\.\[omitted \d+ bytes\]\.\.\./);
+
+    const status = await native.callTool("manage_task", { Action: "status", TaskId: big.taskId });
+    assert.equal(status.truncated, true);
+    assert.ok(status.stdout.startsWith("BIG_HEAD\n"));
+    assert.ok(status.stdout.endsWith("\nBIG_TAIL\n"));
+  } finally {
+    await native.close();
+  }
 });
