@@ -367,9 +367,7 @@ export function formatRosterText(catalog, cfg = null, { workspaceDir = "", maxSe
   const untrusted = Array.isArray(cfg?.untrustedProjectServers) ? cfg.untrustedProjectServers : [];
   if (entries.length === 0 && untrusted.length === 0) return "";
 
-  const header = workspaceDir
-    ? `[agy-codemode] Workspace: ${workspaceDir}\nAvailable offloaded MCPs (use \`codemode_search\` to load signatures):`
-    : `[agy-codemode] Available offloaded MCPs (use \`codemode_search\` to load signatures):`;
+  const header = `[agy-codemode] Available offloaded MCPs (use \`codemode_search\` to load signatures):`;
 
   const shown = entries.slice(0, maxServers);
   const lines = [header, ...shown];

@@ -1181,7 +1181,8 @@ test("14. SessionStart hook progressive roster & conversation-scoped spill logs"
     );
     assert.equal(preSyncOut.injectSteps?.length, 1);
     const preMsg = preSyncOut.injectSteps[0].systemMessage.systemMessage;
-    assert.match(preMsg, /Workspace:/);
+    assert.ok(!preMsg.includes("Workspace:"), "Hook roster should not repeat workspace path");
+    assert.match(preMsg, /^\[agy-codemode\] Available offloaded MCPs/);
     assert.match(preMsg, /`mock` \(lazy, not synced yet\): Mock semantic server/);
 
     const active = readActiveSession(home);
