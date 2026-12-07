@@ -284,7 +284,8 @@ test("5. Full MCP server stdio protocol (initialize -> tools/list -> tools/call)
       arguments: { query: "item", resync: true },
     });
     const searchText = search.result.content[0].text;
-    assert.match(searchText, /^\[codemode_search: 2\/2 matched/);
+    assert.match(searchText, /^`\[codemode_search: 2\/2 matched/);
+    assert.ok(searchText.includes("\n\n```text\n"));
     assert.ok(searchText.includes("mock/list_items"));
 
     const exec = await rpc("tools/call", {
@@ -295,9 +296,9 @@ test("5. Full MCP server stdio protocol (initialize -> tools/list -> tools/call)
     });
     assert.equal(exec.result.isError, false);
     const execText = exec.result.content[0].text;
-    const [headerLine, ...bodyLines] = execText.split("\n");
-    assert.match(headerLine, /^\[ok exit=0 \d+ms .+ \| 1x mock\.list_items\]$/);
-    assert.equal(JSON.parse(bodyLines.join("\n").trim()).total, 4);
+    const execMatch = execText.match(/^`(\[ok exit=0 \d+ms .+ \| 1x mock\.list_items\])`\n\n```text\n([\s\S]*)\n```$/);
+    assert.ok(execMatch, `Unexpected execute format:\n${execText}`);
+    assert.equal(JSON.parse(execMatch[2].trim()).total, 4);
   } finally {
     proc.kill("SIGTERM");
     fs.rmSync(home, { recursive: true, force: true });
@@ -422,8 +423,41 @@ test("7. Compact plain-text formatting, ANSI stripping, head+tail truncation, an
     );
     assert.equal(
       mixed,
-      "[err exit=1 42ms bwrap+node-permission | 2x read_file, 1x run_command (1 err)]\nstep 1 ok\n--- stderr ---\nTypeError: boom"
+      "`[err exit=1 42ms bwrap+node-permission | 2x read_file, 1x run_command (1 err)]`\n\n```text\nstep 1 ok\n--- stderr ---\nTypeError: boom\n```"
     );
+
+    // Markdown fence safety: triple backticks in body switch to ~~~; both ``` and ~~~ grow fence to ````
+    const withTicks = formatExecuteResult(
+      {
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        sandboxMode: "bwrap+node-permission",
+        durationMs: 7,
+        mcpCalls: [],
+        stdout: "```js\nconsole.log(1);\n```\n",
+        stderr: "",
+        truncated: false,
+      },
+      { home }
+    );
+    assert.ok(withTicks.includes("\n\n~~~text\n```js\nconsole.log(1);\n```\n~~~"), `Expected ~~~ fence:\n${withTicks}`);
+
+    const withBoth = formatExecuteResult(
+      {
+        ok: true,
+        exitCode: 0,
+        timedOut: false,
+        sandboxMode: "bwrap+node-permission",
+        durationMs: 8,
+        mcpCalls: [],
+        stdout: "```\ncode\n```\n~~~\nmore\n~~~\n",
+        stderr: "",
+        truncated: false,
+      },
+      { home }
+    );
+    assert.ok(withBoth.includes("\n\n````text\n```\ncode\n```\n~~~\nmore\n~~~\n````"), `Expected 4-backtick fence:\n${withBoth}`);
 
     // Tail-biased head+tail truncation + spill-to-file
     const lines = Array.from({ length: 300 }, (_, i) => `line-${String(i + 1).padStart(3, "0")}: payload-abcdefghij`);
@@ -473,7 +507,8 @@ test("7. Compact plain-text formatting, ANSI stripping, head+tail truncation, an
       },
       { detail: "summary" }
     );
-    assert.ok(searchOut.startsWith("[codemode_search: 1/1 matched (5 indexed) | servers: native]"));
+    assert.ok(searchOut.startsWith("`[codemode_search: 1/1 matched (5 indexed) | servers: native]`\n\n```text\n"));
+    assert.ok(searchOut.endsWith("\n```"));
     assert.ok(searchOut.includes("native/read_file (./servers/native/readFile.ts)"));
     assert.ok(searchOut.includes("sig: readFile(args: { Path: string })"));
   } finally {

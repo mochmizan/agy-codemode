@@ -229,11 +229,78 @@ export function truncateHeadTail(text, maxBytes, spillPath = null) {
 }
 
 /**
- * Formats codemode_execute result as compact plain text guaranteed <= MAX_OUTPUT_BYTES UTF-8 bytes:
- *   [ok exit=0 116ms bwrap+node-permission | 2x read_file]
+ * Picks a CommonMark-safe fence strictly longer than any backtick/tilde run in `text`.
+ * Prefers ``` (3 bytes), falls back to ~~~ (3 bytes) if text contains ```, and only
+ * grows beyond 3 chars if text contains both ``` and ~~~.
+ */
+function pickFence(text) {
+  const longestRun = (str, chCode) => {
+    let max = 0;
+    let cur = 0;
+    for (let i = 0; i < str.length; i++) {
+      if (str.charCodeAt(i) === chCode) {
+        cur++;
+        if (cur > max) max = cur;
+      } else {
+        cur = 0;
+      }
+    }
+    return max;
+  };
+  const maxTicks = longestRun(text, 96); // '`'
+  if (maxTicks < 3) return "```";
+  const maxTildes = longestRun(text, 126); // '~'
+  if (maxTildes < 3) return "~~~";
+  return maxTicks <= maxTildes
+    ? "`".repeat(maxTicks + 1)
+    : "~".repeat(maxTildes + 1);
+}
+
+/**
+ * Formats a header + body as a Markdown inline-code header followed by a fenced
+ * code block so Markdown tool-output renderers preserve newlines and alignment,
+ * while strictly respecting `limitBytes` UTF-8 bytes.
+ */
+function formatFencedOutput(header, body, limitBytes, { spillHome = null, spillDir = null, workspaceDir = "" } = {}) {
+  const headerLine = `\`${header}\``;
+  const wrap = (content, fence) => `${headerLine}\n\n${fence}text\n${content}\n${fence}`;
+
+  const fullFence = pickFence(body);
+  const fullRendered = wrap(body, fullFence);
+  if (Buffer.byteLength(fullRendered, "utf8") <= limitBytes) {
+    return fullRendered;
+  }
+
+  const spillPath = spillHome ? spillOutputToFile(spillHome, body, { spillDir, workspaceDir }) : null;
+  let fence = "```";
+  let truncatedBody = body;
+  for (let pass = 0; pass < 3; pass++) {
+    const wrapperBytes = Buffer.byteLength(wrap("", fence), "utf8");
+    const bodyByteBudget = Math.max(120, limitBytes - wrapperBytes);
+    truncatedBody = truncateHeadTail(body, bodyByteBudget, spillPath).text;
+    const neededFence = pickFence(truncatedBody);
+    if (neededFence === fence && Buffer.byteLength(wrap(truncatedBody, fence), "utf8") <= limitBytes) {
+      return wrap(truncatedBody, fence);
+    }
+    fence = neededFence;
+  }
+
+  const finalWrapperBytes = Buffer.byteLength(wrap("", fence), "utf8");
+  const finalBudget = Math.max(0, limitBytes - finalWrapperBytes);
+  const safeEnd = findHeadEndByBytes(truncatedBody, finalBudget);
+  return wrap(truncatedBody.slice(0, safeEnd), fence);
+}
+
+/**
+ * Formats codemode_execute result as compact Markdown (inline-code status header +
+ * fenced text block) guaranteed <= MAX_OUTPUT_BYTES UTF-8 bytes:
+ *   `[ok exit=0 116ms bwrap+node-permission | 2x read_file]`
+ *
+ *   ```text
  *   <raw stdout>
  *   --- stderr ---
  *   <raw stderr (only when non-empty)>
+ *   ```
  */
 export function formatExecuteResult(result, { home, maxOutputChars, spillDir = null, workspaceDir = "" } = {}) {
   const limitBytes = Number.isFinite(maxOutputChars)
@@ -267,26 +334,23 @@ export function formatExecuteResult(result, { home, maxOutputChars, spillDir = n
     body = "(no output)";
   }
 
-  const headerBytes = Buffer.byteLength(header, "utf8") + 1;
-  const bodyByteBudget = Math.max(200, limitBytes - headerBytes);
-  if (Buffer.byteLength(body, "utf8") > bodyByteBudget) {
-    const spillPath = spillOutputToFile(home, body, { spillDir, workspaceDir });
-    const { text: truncatedBody } = truncateHeadTail(body, bodyByteBudget, spillPath);
-    return `${header}\n${truncatedBody}`;
-  }
-
-  return `${header}\n${body}`;
+  return formatFencedOutput(header, body, limitBytes, {
+    spillHome: home,
+    spillDir,
+    workspaceDir,
+  });
 }
 
 /**
- * Formats codemode_search result as compact plain text guaranteed <= MAX_OUTPUT_BYTES UTF-8 bytes.
+ * Formats codemode_search result as compact Markdown (inline-code header +
+ * fenced text block) guaranteed <= MAX_OUTPUT_BYTES UTF-8 bytes.
  */
 export function formatSearchResult(result, { detail = "summary", maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES } = {}) {
   const limitBytes = Math.max(MIN_OUTPUT_BYTES, Math.min(MAX_OUTPUT_BYTES, Math.floor(maxOutputBytes)));
   const servers = (result.configuredServers || []).join(", ") || "none";
   const header = `[codemode_search: ${result.returnedCount}/${result.matchedCount} matched (${result.totalIndexedTools} indexed) | servers: ${servers}]`;
 
-  const lines = [header];
+  const lines = [];
   if (Array.isArray(result.errors) && result.errors.length > 0) {
     const errText = result.errors.map((e) => `${e.server}: ${e.error}`).join("; ");
     lines.push(`errors: ${errText}`);
@@ -343,9 +407,5 @@ export function formatSearchResult(result, { detail = "summary", maxOutputBytes 
     }
   }
 
-  const fullText = lines.join("\n");
-  if (Buffer.byteLength(fullText, "utf8") > limitBytes) {
-    return truncateHeadTail(fullText, limitBytes, null).text;
-  }
-  return fullText;
+  return formatFencedOutput(header, lines.join("\n"), limitBytes);
 }

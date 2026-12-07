@@ -4,6 +4,7 @@
 - Use `codemode_execute({ code, timeoutMs?, maxOutputChars? })` (MCP `agy-codemode_agy-codemode`, no schema read needed) to batch independent calls (`Promise.allSettled`), chain dependent steps, filter large outputs before logging a compact summary, or call offloaded/multi-step upstream MCPs.
 - Use native `run_command` for standalone shell, `git`, or Python CLI commands (never wrap a single CLI call in JS).
 - Use native `edit_file` / `write_file` for standalone user-facing edits (so Undo/diff UI tracks them); use `codemode_execute` only for patterned multi-file edits or edit+verify batches.
+- **Keep stdout compact:** Filter, slice, or summarize inside JS before `console.log` (or raise `maxOutputChars` only when needed) — raw multi-file dumps truncate mid-output and force a second read.
 
 **Globals in `codemode_execute` (top-level `await` + TS, no `import` needed):**
 - `readFile({ Path, StartLine?, EndLine?, ByteOffset? })` → `{ path, content, totalLines, startLine, endLine, truncated }`
